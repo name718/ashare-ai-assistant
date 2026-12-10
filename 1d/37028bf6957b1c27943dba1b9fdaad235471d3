@@ -1,0 +1,53 @@
+README.md
+  s_aa9d8d87663d9f::t_a2cd22519f981b 104,108,111-112,116-117
+app/components/NotificationSettings.vue
+  s_aa9d8d87663d9f::t_410b5f0fd86507 1-112
+app/components/SettingsPanel.vue
+  s_aa9d8d87663d9f::t_55149c83bd4776 69
+app/composables/useDesk.ts
+  s_aa9d8d87663d9f::t_16ab7ad6fe7cd7 1,6
+server/api/[action].ts
+  s_aa9d8d87663d9f::t_e0db7140bd8e3c 20,28-32,65-88,186,198-204
+server/utils/daily-plan.ts
+  s_aa9d8d87663d9f::t_02b407d5c33d3e 516
+server/utils/dichat.ts
+  s_aa9d8d87663d9f::t_26f811c9b8beb6 3,6-30,36-37,40-112,118-123,133,142,146,173-182,188,225-226,230-250,252
+server/utils/engine.ts
+  s_aa9d8d87663d9f::t_d8db83b6dea79f 4,268-277,483,495,514-521,530-531,544-565
+server/utils/intraday-brief.ts
+  s_aa9d8d87663d9f::t_84d708da1b1a2c 1-35
+server/utils/trading-jobs.ts
+  s_aa9d8d87663d9f::t_ad36020533cf78 1-8,27-66,77-81,92-93,111-112,115-116,119-124,134-140,155,175
+shared/intraday-brief.ts
+  s_aa9d8d87663d9f::t_451f3ef257de89 1-107
+shared/notification-settings.ts
+  s_aa9d8d87663d9f::t_f5095c777d06aa 1-22
+shared/trading-schedule.ts
+  s_aa9d8d87663d9f::t_fd7c5987d8dd48 1,16-19,22-30
+tests/action-cue.test.ts
+  s_aa9d8d87663d9f::t_e7f94d8f5d1200 3,98-119
+tests/dichat.test.ts
+  s_aa9d8d87663d9f::t_9beeccea896605 20-22,30,36-38,43,62-110
+tests/integration.mjs
+  s_aa9d8d87663d9f::t_25607d620b7324 98-123,171-172
+tests/schedule-integration.mjs
+  s_aa9d8d87663d9f::t_9652faf97c03c6 105,151-154,156-161,163-183
+tests/trading-schedule.test.ts
+  s_aa9d8d87663d9f::t_6d747a7dcb7ad3 1,38-53
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8-2612100003.100",
+  "base_commit_sha": "1d37028bf6957b1c27943dba1b9fdaad235471d3",
+  "prompts": {},
+  "sessions": {
+    "s_aa9d8d87663d9f": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a259f1-811d-73f1-9e9a-4a0778c45e63",
+        "model": "gpt-6.2-astra"
+      },
+      "human_author": "majuntao <majuntao_v@didiglobal.com>"
+    }
+  }
+}
