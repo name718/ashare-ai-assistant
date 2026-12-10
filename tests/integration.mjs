@@ -95,6 +95,32 @@ try {
     }),
   );
   await post("pool-add", await payload({ code: "600999", name: "招商证券" }));
+  const initial = (await state()).notifications;
+  const prefs = { ...initial.settings, buy: false, morningTime: "09:18" };
+  const n = {
+    version: initial.version,
+    preferences: prefs,
+    webhook: "https://im-dichat.xiaojukeji.com/api/hooks/incoming/test-only",
+  };
+  await post(
+    "notifications",
+    { ...n, webhook: "https://example.org/test-only" },
+    false,
+  );
+  await post(
+    "notifications",
+    { ...n, preferences: { ...prefs, morningTime: "10:50" } },
+    false,
+  );
+  await post("notifications", n);
+  await post("notifications", n, false);
+  const stored = (await state()).notifications;
+  assert.deepEqual(stored.settings, prefs);
+  assert.equal(stored.configured, true);
+  assert.ok(
+    !JSON.stringify(await state()).includes("hooks/incoming/test-only"),
+  );
+  await post("notifications", { ...n, version: stored.version, webhook: "" });
   const cfg = (await state()).book.settings;
   await post(
     "settings",
@@ -142,6 +168,8 @@ try {
   await start();
   await post("login", creds);
   status = await state();
+  assert.deepEqual(status.notifications.settings, prefs);
+  assert.equal(status.notifications.configured, true);
   assert.equal(status.monitor.running, false);
   assert.ok(status.book.pool.length);
   await post("start", {});

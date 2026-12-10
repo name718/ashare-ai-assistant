@@ -17,6 +17,7 @@ import {
   expire,
   audit,
   settledDay,
+  transaction,
 } from "../utils/storage";
 import {
   enableMonitoring,
@@ -24,7 +25,11 @@ import {
   runtimeStatus,
   validCli,
 } from "../utils/control";
-import { cancelPending } from "../utils/dichat";
+import {
+  cancelPending,
+  notificationView,
+  saveNotificationSettings,
+} from "../utils/dichat";
 import { monitor } from "../utils/engine";
 import { testConnection, agentLabel } from "../utils/agent";
 import { query } from "../utils/market";
@@ -56,6 +61,30 @@ const settings = z.object({
   universe: z.array(code).max(40),
   feed: z.enum(["demo", "live", "akshare"]),
   analyst: z.enum(["codex", "rules"]),
+});
+const notifications = z.object({
+  version: z.number().int().nonnegative(),
+  webhook: z.string().trim().max(512).optional(),
+  preferences: z
+    .object({
+      morning: z.boolean(),
+      morningTime: z
+        .string()
+        .regex(/^09:[0-2][0-9]$/, "盘前时间为 09:00–09:29"),
+      intraday: z.boolean(),
+      buy: z.boolean(),
+      sell: z.boolean(),
+      health: z.boolean(),
+      close: z.boolean(),
+      closeTime: z
+        .string()
+        .regex(/^15:(?:0[5-9]|[1-5][0-9])$/, "盘后时间为 15:05–15:59"),
+      week: z.boolean(),
+      weekTime: z
+        .string()
+        .regex(/^15:(?:0[5-9]|[1-5][0-9])$/, "周报时间为 15:05–15:59"),
+    })
+    .strict(),
 });
 const sessions = new Map<string, number>();
 let failed: number[] = [];
@@ -154,6 +183,7 @@ export default defineEventHandler(async (event) => {
         i.status = "已失效";
     const account = ledgerView(b.ledger, settledDay());
     return {
+      notifications: notificationView(),
       alerts: stockAlerts(),
       book: b,
       account,
@@ -165,6 +195,13 @@ export default defineEventHandler(async (event) => {
   if (method !== "POST") throw createError({ statusCode: 405 });
   const body = (await readBody(event)) || {};
   try {
+    if (action === "notifications") {
+      const data = notifications.parse(body);
+      transaction(() =>
+        saveNotificationSettings(data.version, data.preferences, data.webhook),
+      );
+      return { ok: true };
+    }
     if (action === "logout") {
       sessions.delete(hash(cookie));
       deleteCookie(event, "assistant_session", { path: "/" });

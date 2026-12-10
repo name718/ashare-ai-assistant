@@ -1,3 +1,4 @@
+import { notificationDefaults } from "../shared/notification-settings.ts";
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
@@ -33,4 +34,20 @@ test("按完整交易所交易日历识别节假日和调休周末", () => {
   assert.equal(cal["2026-10-08"], true);
   assert.equal(cal["2026-10-10"], false);
   assert.throws(() => parseCalendar("2026-10", days.slice(1)));
+});
+
+test("自选时间、分别关闭通知及补发窗口", () => {
+  const prefs = {
+    ...notificationDefaults,
+    morningTime: "09:12",
+    close: false,
+    weekTime: "15:42",
+  };
+  const due = (at: string) => dueReports(t("2026-12-11T" + at), prefs);
+  assert.deepEqual(due("09:11"), []);
+  assert.deepEqual(due("09:12"), ["morning"]);
+  assert.deepEqual(due("09:30"), []);
+  assert.deepEqual(due("15:41"), []);
+  assert.deepEqual(due("15:42"), ["week"]);
+  assert.deepEqual(due("16:00"), []);
 });

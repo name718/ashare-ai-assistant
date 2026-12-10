@@ -1,32 +1,126 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
+import { shDay } from "#desk/types";
 import { db } from "#desk/database";
 
-function webhook() {
+import {
+  notificationDefaults,
+  type NotificationSettings,
+  type NotificationView,
+} from "#desk/notification-settings";
+db.exec(`CREATE TABLE IF NOT EXISTS notification_config(
+  id INTEGER PRIMARY KEY CHECK(id=1), version INTEGER NOT NULL, prefs TEXT NOT NULL, webhook TEXT
+)`);
+function config() {
+  return db
+    .prepare("SELECT version,prefs,webhook FROM notification_config WHERE id=1")
+    .get();
+}
+export function notificationPreferences(): NotificationSettings {
+  const row = config();
+  return row
+    ? { ...notificationDefaults, ...JSON.parse(String(row.prefs)) }
+    : { ...notificationDefaults };
+}
+export function validWebhook(value: string) {
+  return /^https:\/\/im-dichat\.xiaojukeji\.com\/api\/hooks\/incoming\/[a-zA-Z0-9-]+$/.test(
+    value,
+  );
+}
+function fileWebhook() {
   try {
     const file = resolve(
       process.env.ASHARE_DATA_DIR || ".data",
       "dichat-webhook",
     );
-    const u = new URL(readFileSync(file, "utf8").trim());
-    if (
-      u.origin === "https://im-dichat.xiaojukeji.com" &&
-      /^\/api\/hooks\/incoming\/[a-zA-Z0-9-]+$/.test(u.pathname) &&
-      !u.search &&
-      !u.hash &&
-      !u.username &&
-      !u.password
-    )
-      return u;
+    const value = readFileSync(file, "utf8").trim();
+    if (validWebhook(value)) return value;
   } catch {}
 }
-const url = webhook();
+const originalWebhook = fileWebhook();
+function webhook() {
+  const value = config()?.webhook ?? originalWebhook;
+  return typeof value === "string" && validWebhook(value) ? value : undefined;
+}
+export function notificationView(): NotificationView {
+  return {
+    settings: notificationPreferences(),
+    version: Number(config()?.version ?? 0),
+    configured: !!webhook(),
+  };
+}
+function allowed(id: string, text: string, prefs: NotificationSettings) {
+  const [kind, , report, direction] = id.split("/");
+  if (kind === "health") return prefs.health;
+  if (
+    kind === "report" &&
+    (report === "morning" ||
+      report === "intraday" ||
+      report === "close" ||
+      report === "week")
+  )
+    return prefs[report];
+  if (kind === "signal") {
+    const buy = direction
+      ? direction === "买入"
+      : text.startsWith("**观市 · 买入提醒");
+    return buy ? prefs.buy : prefs.sell;
+  }
+  return true;
+}
+// Caller holds a transaction so an invalid edit cannot partially change delivery.
+export function saveNotificationSettings(
+  version: number,
+  prefs: NotificationSettings,
+  replacement?: string,
+) {
+  const old = config();
+  if (version !== Number(old?.version ?? 0))
+    throw Error("通知设置已更新，请重新打开设置页");
+  if (replacement && !validWebhook(replacement))
+    throw Error("请填写有效的滴聊机器人地址");
+  const previous = notificationPreferences();
+  const changedDestination = !!replacement && replacement !== webhook();
+  db.prepare(
+    "INSERT OR REPLACE INTO notification_config(id,version,prefs,webhook) VALUES(1,?,?,?)",
+  ).run(
+    version + 1,
+    JSON.stringify(prefs),
+    replacement || old?.webhook || null,
+  );
+  const pending = db
+    .prepare("SELECT id,text FROM dichat_outbox WHERE status='待发送'")
+    .all();
+  for (const row of pending) {
+    const kind = String(row.id).startsWith("report/")
+      ? String(row.id).split("/")[2]
+      : undefined;
+    const timeChanged =
+      (kind === "morning" || kind === "week" || kind === "close") &&
+      previous[`${kind}Time`] !== prefs[`${kind}Time`];
+    if (
+      changedDestination ||
+      !allowed(String(row.id), String(row.text), prefs) ||
+      timeChanged
+    ) {
+      // A rescheduled, undelivered report can be regenerated in its new window.
+      db.prepare(
+        "DELETE FROM dichat_outbox WHERE id=? AND status='待发送'",
+      ).run(row.id!);
+    }
+  }
+}
 db.exec(`CREATE TABLE IF NOT EXISTS dichat_outbox(
   id TEXT PRIMARY KEY, text TEXT NOT NULL, expires INTEGER NOT NULL,
   next INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT '待发送'
 )`);
 export function enqueueSignal(id: string, text: string, expires: number) {
-  if (!url || expires <= Date.now()) return;
+  if (
+    !webhook() ||
+    expires <= Date.now() ||
+    !allowed(id, text, notificationPreferences())
+  )
+    return;
   db.prepare(
     "INSERT OR IGNORE INTO dichat_outbox(id,text,expires,next) VALUES(?,?,?,?)",
   ).run(id, text, expires, Date.now());
@@ -36,7 +130,7 @@ export function alreadyQueued(id: string) {
 }
 export function cancelPending() {
   db.prepare(
-    "UPDATE dichat_outbox SET status='已失效' WHERE status='待发送' AND id NOT LIKE 'report/%'",
+    "UPDATE dichat_outbox SET status='已失效' WHERE status='待发送' AND (id NOT LIKE 'report/%' OR id LIKE 'report/%/intraday')",
   ).run();
 }
 export function notificationState() {
@@ -45,10 +139,11 @@ export function notificationState() {
       "SELECT status,next FROM dichat_outbox ORDER BY rowid DESC LIMIT 1",
     )
     .get();
-  return { configured: !!url, last: last?.status || "暂无信号" };
+  return { configured: !!webhook(), last: last?.status || "暂无信号" };
 }
 let busy = false;
 export async function deliverSignals(includeTrades = true) {
+  const url = webhook();
   if (busy || !url) return;
   busy = true;
   try {
@@ -75,12 +170,22 @@ export async function deliverSignals(includeTrades = true) {
     let ok = false,
       retryable = false;
     try {
+      // Read the deadline from the queue so retries and pre-upgrade pending alerts
+      // display the same deadline the sender actually enforces.
+      let text = String(row.text);
+      if (/^\*\*观市 · (买入|卖出)提醒\*\*\n/.test(text)) {
+        const expiry = beijingTime(Number(row.expires));
+        text = text.replace(
+          /(\n行情时间 [^\n]*)/,
+          (_, line) => line + "\n过期时间 " + expiry + "（北京时间）",
+        );
+      }
       const res = await fetch(url, {
         method: "POST",
         redirect: "error",
         signal: AbortSignal.timeout(5000),
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ text: row.text, markdown: true }),
+        body: JSON.stringify({ text, markdown: true }),
       });
       if (res.ok) {
         const data = await res.json();
@@ -117,19 +222,32 @@ export async function deliverSignals(includeTrades = true) {
     busy = false;
   }
 }
-export function signalText(
-  side: string,
-  code: string,
-  price: string,
-  qty: number,
-  at: string,
-  current?: number,
-  line?: number | null,
-) {
-  const time = new Date(at).toLocaleString("zh-CN", {
+function beijingTime(time: number) {
+  return new Date(time).toLocaleString("zh-CN", {
     timeZone: "Asia/Shanghai",
     hour12: false,
   });
-  return `**观市 · ${side}提醒**\n股票 ${code}\n现价 ${current?.toFixed(2) ?? "待核对"} 元 · 保护线 ${line?.toFixed(2) ?? "待核对"}
+}
+export function enqueueTradeAlert(alert: {
+  side: "买入" | "卖出";
+  code: string;
+  price: string;
+  qty: number;
+  at: string;
+  current: number;
+  line?: number | null;
+  expires: number;
+}) {
+  const { side, code, price, qty, at, current, line, expires } = alert;
+  const id = ["signal", shDay(Date.parse(at)), code].join("/");
+  // An unsuffixed key created by the previous version already consumed one direction.
+  const legacy = db
+    .prepare("SELECT text FROM dichat_outbox WHERE id=?")
+    .get(id);
+  if (String(legacy?.text || "").startsWith("**观市 · " + side + "提醒**"))
+    return;
+  const time = beijingTime(Date.parse(at));
+  const text = `**观市 · ${side}提醒**\n股票 ${code}\n现价 ${current.toFixed(2)} 元 · 保护线 ${line?.toFixed(2) ?? "待核对"}
 参考价 ${price} · ${qty} 股\n行情时间 ${time}（北京时间）\n请在券商核对现价后手动决定。`;
+  enqueueSignal(id + "/" + side, text, expires);
 }

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { formatIntradayBrief } from "../shared/intraday-brief.ts";
 import { actionCue, holdingDiscipline } from "../shared/action-cue.ts";
 import { defaults, type Quote } from "../shared/types.ts";
 import { riskSessions } from "../shared/stock-risk.ts";
@@ -93,4 +94,26 @@ test("除权缺口只在真实估值中保留，ATR仅使用同一复权基准",
     ) < 1e-8,
   );
   assert.equal(riskSessions(hist, "2026-11-20", "2026-11-21").length, 0);
+});
+
+test("盘中简报只列仍满足条件的机会，沿用当前预算和行情截止时间", () => {
+  const d = fixture(),
+    q = d.monitor.quotes[0]!;
+  const active = formatIntradayBrief(d, now + 60000);
+  assert.match(active.text, /当前已触发/);
+  assert.match(active.text, /300 股/);
+  assert.equal(active.expires, now + 360000);
+  assert.match(active.text, /10:11:00/);
+  q.price = 6;
+  q.bars[0]!.c = 6;
+  const missed = formatIntradayBrief(d, now + 60000);
+  assert.doesNotMatch(missed.text, /当前已触发/);
+  assert.match(missed.text, /越过|等待|等 5 分钟/);
+  const stale = formatIntradayBrief(d, now + 370000);
+  assert.match(stale.text, /行情待更新/);
+  assert.doesNotMatch(stale.text, /买入观察/);
+  d.account.cash = "0";
+  q.price = 5.01;
+  q.bars[0]!.c = 5.01;
+  assert.doesNotMatch(formatIntradayBrief(d, now).text, /当前已触发/);
 });

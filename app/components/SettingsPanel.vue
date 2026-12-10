@@ -66,6 +66,7 @@ async function test() {
 }
 </script>
 <template>
+  <NotificationSettings />
   <section class="card">
     <form @submit.prevent="save">
       <header><h2>行情与研判</h2></header>

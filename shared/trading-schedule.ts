@@ -1,3 +1,4 @@
+import { notificationDefaults, minutesAt } from "#desk/notification-settings";
 export function tradingClock(now = Date.now()) {
   const d = new Date(now + 8 * 3600000);
   const minute = d.getUTCHours() * 60 + d.getUTCMinutes(),
@@ -12,13 +13,21 @@ export function tradingClock(now = Date.now()) {
   return { day, minute, weekday, session };
 }
 export type ReportKind = "morning" | "close" | "week";
-export function dueReports(now: number): ReportKind[] {
+export function dueReports(
+  now: number,
+  prefs = notificationDefaults,
+): ReportKind[] {
   const { minute, weekday } = tradingClock(now);
   if (weekday === 0 || weekday === 6) return [];
-  if (minute >= 545 && minute < 570) return ["morning"];
-  if (minute >= 915 && minute < 960)
-    return weekday === 5 && minute >= 930 ? ["close", "week"] : ["close"];
-  return [];
+  if (prefs.morning && minute >= minutesAt(prefs.morningTime) && minute < 570)
+    return ["morning"];
+  const due: ReportKind[] = [];
+  if (minute < 960) {
+    if (prefs.close && minute >= minutesAt(prefs.closeTime)) due.push("close");
+    if (prefs.week && weekday === 5 && minute >= minutesAt(prefs.weekTime))
+      due.push("week");
+  }
+  return due;
 }
 export function reportExpiry(day: string, kind: ReportKind) {
   return Date.parse(

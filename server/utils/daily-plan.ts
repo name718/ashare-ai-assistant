@@ -513,7 +513,7 @@ export async function generatePlan(
   }
   const plan = {
     key,
-    generated: new Date().toISOString(),
+    generated: new Date(Date.now()).toISOString(),
     analyst: s.analyst === "codex" ? agentLabel() : "研究规则",
     scanned: market.scanned,
     mainboard: market.mainboard,

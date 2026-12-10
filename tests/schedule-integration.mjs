@@ -102,7 +102,7 @@ function start() {
       env: {
         ...process.env,
         HOST: "127.0.0.1",
-        NITRO_UNIX_SOCKET: join(dir,"http.sock"),
+        NITRO_UNIX_SOCKET: join(dir, "http.sock"),
         ASHARE_DATA_DIR: dir,
         AKSHARE_PYTHON: python,
       },
@@ -148,14 +148,39 @@ try {
   );
   fixture.pool.push({ code: "601000", name: "模拟观察" });
   db.prepare("UPDATE kv SET v=? WHERE k='book'").run(JSON.stringify(fixture));
-  setTime("2026-12-15T10:00");
-  await delay(6000);
-  setTime("2026-12-15T10:05");
+  // A cold start at 10:50 must report even when today's feed is unavailable.
+  await stop();
+  setTime("2026-12-15T10:50");
+  start();
   await waitFor(4);
-  assert.match(captured()[3], /行情监控异常/);
-  setTime("2026-12-15T10:10");
-  await delay(5500);
+  assert.match(captured()[3], /盘中开机简报/);
+  assert.match(captured()[3], /资料不全/);
+  assert.doesNotMatch(captured()[3], /当前已触发/);
+  await stop();
+  start();
+  await delay(6000);
   assert.equal(captured().length, 4);
+  setTime("2026-12-15T10:55");
+  await waitFor(5);
+  assert.match(captured()[4], /行情监控异常/);
+  setTime("2026-12-15T11:00");
+  await delay(5500);
+  assert.equal(captured().length, 5);
+  // Simulate the daemon continuing after system sleep, including a day with a morning report.
+  setTime("2026-12-16T09:05");
+  await waitFor(6);
+  setTime("2026-12-16T10:50");
+  await waitFor(7);
+  assert.match(captured()[6], /盘中开机简报/);
+  // A sleep gap ending at lunch must be remembered even if the morning report was sent.
+  setTime("2026-12-17T09:05");
+  await waitFor(8);
+  setTime("2026-12-17T12:59");
+  await delay(5500);
+  assert.equal(captured().length, 8);
+  setTime("2026-12-17T13:00");
+  await waitFor(9);
+  assert.match(captured()[8], /盘中开机简报/);
   console.log(
     "PASS 连续缺行情告警去重、模拟交易日盘前、盘后、周报，金额隐藏，重启去重与工作日休市静默",
   );

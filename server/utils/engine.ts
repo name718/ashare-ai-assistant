@@ -1,7 +1,7 @@
 import { exchangeOpen } from "./trading-calendar";
 import { tradingClock } from "#desk/trading-schedule";
 import { actionCue, marketOpen } from "../../shared/action-cue";
-import { enqueueSignal, signalText } from "./dichat";
+import { enqueueTradeAlert } from "./dichat";
 import { sellReferences } from "../../shared/stock-detail";
 import { marks } from "./performance-marks";
 import { recordPriceAlerts } from "./stock-detail";
@@ -253,7 +253,6 @@ export class Monitor {
               cue.price === "在券商核对现价"
                 ? q.price.toFixed(2) + " 元（持仓保护线触发）"
                 : cue.price!;
-            const key = ["signal", shDay(), q.code].join("/");
             const line =
               cue.side === "买入"
                 ? plan?.buys.find((x) => x.code === q.code)?.stop
@@ -266,11 +265,16 @@ export class Monitor {
                         ?.available || 0,
                     ).find((x) => x.reached)?.target
                   : q.holdingStops?.[0];
-            enqueueSignal(
-              key,
-              signalText(cue.side, q.code, price, cue.qty, q.at, q.price, line),
-              Date.parse(q.at) + 360000,
-            );
+            enqueueTradeAlert({
+              side: cue.side,
+              code: q.code,
+              price,
+              qty: cue.qty,
+              at: q.at,
+              current: q.price,
+              line,
+              expires: Date.parse(q.at) + 360000,
+            });
           }
         }
         this.message = continuous()
@@ -476,6 +480,7 @@ export class Monitor {
           if (ch.action === "sell" && qty >= 200)
             qty = Math.floor(qty / 200) * 100;
           const ideaId = randomUUID();
+          const expires = now + 300000;
           state.ideas.push({
             id: ideaId,
             code: q.code,
@@ -487,7 +492,7 @@ export class Monitor {
             quoteAt: q.at,
             low,
             high,
-            until: now + 300000,
+            until: expires,
             status: "有效",
             source:
               origin + " / " + (s.feed === "demo" ? "合成行情" : "Tushare"),
@@ -506,15 +511,14 @@ export class Monitor {
             qty > 0 &&
             (ch.action === "buy" || ch.action === "sell")
           ) {
-            enqueueSignal(
-              ["signal", shDay(now), q.code].join("/"),
-              signalText(
-                ch.action === "buy" ? "买入" : "卖出",
-                q.code,
-                low.toFixed(2) + "–" + high.toFixed(2) + " 元",
-                qty,
-                q.at,
-                q.price,
+            enqueueTradeAlert({
+              side: ch.action === "buy" ? "买入" : "卖出",
+              code: q.code,
+              price: low.toFixed(2) + "–" + high.toFixed(2) + " 元",
+              qty,
+              at: q.at,
+              current: q.price,
+              line:
                 q.atr != null
                   ? Number(
                       (
@@ -523,9 +527,8 @@ export class Monitor {
                       ).toFixed(2),
                     )
                   : null,
-              ),
-              now + 300000,
-            );
+              expires,
+            });
           }
         }
       });
@@ -538,8 +541,28 @@ export class Monitor {
       this.analyzing = false;
     }
   }
-  view(b: Book, account: ReturnType<typeof ledgerView>) {
-    const quotes = this.quotes.map((q) => {
+  async refreshLiveBrief() {
+    this.next = 0;
+    const deadline = performance.now() + 95000;
+    while (
+      this.running &&
+      (this.polling || this.calendarPending || this.analyzing) &&
+      performance.now() < deadline
+    )
+      await new Promise((r) => setTimeout(r, 250));
+    if (!this.running || performance.now() >= deadline)
+      throw Error("等待有效行情与复核");
+    await this.tick();
+    while (this.running && this.analyzing && performance.now() < deadline)
+      await new Promise((r) => setTimeout(r, 250));
+    if (this.analyzing) throw Error("分析尚未完成");
+  }
+  view(
+    b: Book,
+    account: ReturnType<typeof ledgerView>,
+    received = this.quotes,
+  ) {
+    const quotes = received.map((q) => {
       const held = account.positions.find((p) => p.code === q.code);
       if (b.settings.feed !== "akshare" || !held) return q;
       const exits = sellReferences(b.ledger, q, marks(q.code), held.available);

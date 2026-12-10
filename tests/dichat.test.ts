@@ -17,7 +17,9 @@ test("按滴聊格式投递，去重、重试、失效与取消均保留在 SQLi
     deliverSignals,
     notificationState,
     cancelPending,
-    signalText,
+    enqueueTradeAlert,
+    notificationView,
+    saveNotificationSettings,
   } = await import("../server/utils/dichat.ts");
   const { db } = await import("../shared/database.ts");
   t.after(() => {
@@ -25,26 +27,20 @@ test("按滴聊格式投递，去重、重试、失效与取消均保留在 SQLi
     rmSync(dir, { recursive: true, force: true });
   });
   let status = 429;
+  const messages: string[] = [];
   const sent = t.mock.method(
     globalThis,
     "fetch",
     async (_url: URL, init: RequestInit) => {
       assert.equal(init.method, "POST");
-      assert.deepEqual(JSON.parse(String(init.body)), {
-        text: message,
-        markdown: true,
-      });
+      const payload = JSON.parse(String(init.body));
+      assert.equal(payload.markdown, true);
+      messages.push(payload.text);
       return new Response(JSON.stringify({ code: 0 }), { status });
     },
   );
   const now = Date.now(),
-    message = signalText(
-      "买入",
-      "600001",
-      "5.10 元",
-      100,
-      new Date(now).toISOString(),
-    );
+    message = "测试通知";
   enqueueSignal("old", message, now - 1);
   enqueueSignal("one", message, now + 60000);
   enqueueSignal("one", message, now + 60000);
@@ -63,4 +59,53 @@ test("按滴聊格式投递，去重、重试、失效与取消均保留在 SQLi
   await deliverSignals();
   assert.equal(sent.mock.callCount(), 2);
   assert.equal(notificationState().last, "已失效");
+  assert.equal(messages[0], message);
+  const time = "2026-12-11T09:40:00+08:00",
+    quoteTime = Date.parse(time);
+  t.mock.method(Date, "now", () => quoteTime + 1000);
+  const alert = {
+    code: "600001",
+    price: "5.10 元",
+    qty: 100,
+    at: time,
+    current: 5.1,
+    expires: quoteTime + 360000,
+  };
+  for (const side of ["买入", "买入", "卖出", "卖出"] as const)
+    enqueueTradeAlert({ ...alert, side });
+  await deliverSignals();
+  await deliverSignals();
+  await deliverSignals();
+  assert.equal(messages.length, 4);
+  for (const [i, side] of ["买入", "卖出"].entries()) {
+    assert.ok(messages[i + 2]?.includes(side + "提醒"));
+    assert.match(messages[i + 2]!, /行情时间 [^\n]*09:40:00/);
+    assert.match(messages[i + 2]!, /过期时间 [^\n]*09:46:00/);
+  }
+  const legacy = "**观市 · 买入提醒**\n行情时间 09:40:00（北京时间）";
+  enqueueSignal("signal/2026-12-11/600002", legacy, quoteTime + 305000);
+  for (const side of ["买入", "卖出"] as const)
+    enqueueTradeAlert({
+      ...alert,
+      code: "600002",
+      side,
+      expires: quoteTime + 305000,
+    });
+  await deliverSignals();
+  await deliverSignals();
+  await deliverSignals();
+  assert.equal(messages.length, 6);
+  assert.match(messages[4]!, /买入提醒/);
+  assert.match(messages[5]!, /卖出提醒/);
+  for (const text of messages.slice(4))
+    assert.match(text, /过期时间 [^\n]*09:45:05/);
+  const prefs = { ...notificationView().settings, buy: false };
+  enqueueTradeAlert({ ...alert, code: "600003", side: "买入" });
+  saveNotificationSettings(0, prefs);
+  enqueueTradeAlert({ ...alert, code: "600004", side: "买入" });
+  enqueueTradeAlert({ ...alert, code: "600003", side: "卖出" });
+  await deliverSignals();
+  await deliverSignals();
+  assert.equal(messages.length, 7);
+  assert.match(messages.at(-1)!, /卖出提醒/);
 });

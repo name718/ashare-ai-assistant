@@ -1,7 +1,9 @@
+import type { NotificationView } from "../../shared/notification-settings";
 import type { StockAlert } from "../../server/utils/stock-detail";
 import type { DailyPlan } from "../../shared/daily-plan";
 import type { Account, Book, Quote } from "../../shared/types";
 export type View = {
+  notifications: NotificationView;
   alerts: StockAlert[];
   account: Account;
   book: Book;
