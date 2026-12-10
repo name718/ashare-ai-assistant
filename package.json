@@ -1,0 +1,39 @@
+{
+  "name": "ashare-ai-assistant",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "imports": {
+    "#desk/*": "./shared/*.ts"
+  },
+  "engines": {
+    "node": ">=22.22.0"
+  },
+  "scripts": {
+    "dev": "nuxt dev --host 127.0.0.1",
+    "build": "nuxt build",
+    "account:create": "node --experimental-strip-types scripts/create-account.mjs",
+    "start": "HOST=127.0.0.1 node .output/server/index.mjs",
+    "test": "node --experimental-strip-types --test tests/*.test.ts",
+    "typecheck": "nuxt typecheck",
+    "test:integration": "node tests/integration.mjs",
+    "format:check": "prettier --check app server shared tests nuxt.config.ts",
+    "test:schedule": "node tests/schedule-integration.mjs"
+  },
+  "dependencies": {
+    "@element-plus/icons-vue": "2.3.2",
+    "decimal.js": "^10.5.0",
+    "echarts": "^6.0.0",
+    "element-plus": "2.11.8",
+    "nuxt": "^4.0.0",
+    "unpdf": "1.4.0",
+    "vue": "^3.5.0",
+    "zod": "^4.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "prettier": "3.6.2",
+    "typescript": "~5.9.0",
+    "vue-tsc": "^3.0.0"
+  }
+}

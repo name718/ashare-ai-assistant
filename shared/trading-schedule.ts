@@ -1,0 +1,48 @@
+export function tradingClock(now = Date.now()) {
+  const d = new Date(now + 8 * 3600000);
+  const minute = d.getUTCHours() * 60 + d.getUTCMinutes(),
+    day = d.toISOString().slice(0, 10),
+    weekday = d.getUTCDay();
+  const session =
+    minute >= 570 && minute < 690
+      ? "上午"
+      : minute >= 780 && minute < 895
+        ? "下午"
+        : null;
+  return { day, minute, weekday, session };
+}
+export type ReportKind = "morning" | "close" | "week";
+export function dueReports(now: number): ReportKind[] {
+  const { minute, weekday } = tradingClock(now);
+  if (weekday === 0 || weekday === 6) return [];
+  if (minute >= 545 && minute < 570) return ["morning"];
+  if (minute >= 915 && minute < 960)
+    return weekday === 5 && minute >= 930 ? ["close", "week"] : ["close"];
+  return [];
+}
+export function reportExpiry(day: string, kind: ReportKind) {
+  return Date.parse(
+    day + (kind === "morning" ? "T09:30" : "T16:00") + ":00+08:00",
+  );
+}
+export function parseCalendar(month: string, rows: unknown) {
+  if (!Array.isArray(rows)) throw Error("未取得交易日历");
+  const count = new Date(
+    Date.UTC(Number(month.slice(0, 4)), Number(month.slice(5)), 0),
+  ).getUTCDate();
+  const days: Record<string, boolean> = {};
+  for (const row of rows) {
+    if (
+      !row ||
+      !/^\d{4}-\d{2}-\d{2}$/.test(row.jyrq) ||
+      !row.jyrq.startsWith(month + "-") ||
+      !["0", "1"].includes(row.jybz)
+    )
+      continue;
+    days[row.jyrq] = row.jybz === "1";
+  }
+  for (let i = 1; i <= count; i++)
+    if (days[month + "-" + String(i).padStart(2, "0")] === undefined)
+      throw Error("交易日历不完整");
+  return days;
+}

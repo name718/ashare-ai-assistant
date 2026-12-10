@@ -1,0 +1,12 @@
+import { DatabaseSync } from "node:sqlite";
+import { chmodSync, mkdirSync } from "node:fs";
+import { resolve, join } from "node:path";
+const dir = resolve(process.env.ASHARE_DATA_DIR || ".data");
+mkdirSync(dir, { recursive: true, mode: 0o700 });
+const file = join(dir, "assistant.sqlite");
+export const db = new DatabaseSync(file);
+chmodSync(file, 0o600);
+db.exec(`PRAGMA journal_mode=WAL; PRAGMA busy_timeout=3000;
+CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY, v TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS requests(id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL);
+`);

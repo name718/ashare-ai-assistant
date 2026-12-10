@@ -1,0 +1,52 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import {
+  cashAtRisk,
+  dailyCandles,
+  stockBuyGate,
+} from "../shared/stock-risk.ts";
+const index = { day: "2026-12-09", close: 101, ma: 100 };
+test("市场和个股使用同日已收线数据，缺量或缺波幅只观察", () => {
+  const check = (
+    market = index,
+    ma: number | null = 10,
+    atr: number | null = 0.5,
+    amount?: number,
+  ) => stockBuyGate(market, index.day, 11, ma, atr, amount);
+  assert.equal(check(index, 10, 0.5, 1e8), "");
+  assert.match(check({ ...index, close: 99 }, 10, 0.5, 1e8), /大盘偏弱/);
+  assert.match(check({ ...index, day: "2026-12-08" }), /待更新/);
+  assert.match(check(index, 11, 0.5, 1e8), /均线/);
+  assert.match(check(index, 10, null, 1e8), /样本不足/);
+  assert.match(check(index, 10, 0.5, 1e8 - 1), /不足1亿元/);
+  assert.match(check(), /成交额待核对/);
+  assert.equal(cashAtRisk(5.1, 4.8, 200), 60);
+  assert.equal(cashAtRisk(5.1, null, 200), null);
+});
+test("仅汇总完整交易日成交额，缺失不得作为零填充", () => {
+  const bars = Array.from({ length: 48 }, (_, i) => {
+    const m = i < 24 ? 575 + i * 5 : 785 + (i - 24) * 5;
+    return {
+      t:
+        index.day +
+        " " +
+        String(Math.floor(m / 60)).padStart(2, "0") +
+        ":" +
+        String(m % 60).padStart(2, "0") +
+        ":00",
+      o: 10,
+      h: 12,
+      l: 9,
+      c: 11,
+      v: 260,
+      amount: 3200,
+    };
+  });
+  assert.equal(dailyCandles(bars)[0]?.amount, 48 * 3200);
+  assert.deepEqual(dailyCandles(bars.slice(1)), []);
+  assert.equal(
+    dailyCandles([{ ...bars[0]!, amount: undefined }, ...bars.slice(1)])[0]
+      ?.amount,
+    undefined,
+  );
+});

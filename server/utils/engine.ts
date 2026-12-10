@@ -1,0 +1,575 @@
+import { exchangeOpen } from "./trading-calendar";
+import { tradingClock } from "#desk/trading-schedule";
+import { actionCue, marketOpen } from "../../shared/action-cue";
+import { enqueueSignal, signalText } from "./dichat";
+import { sellReferences } from "../../shared/stock-detail";
+import { marks } from "./performance-marks";
+import { recordPriceAlerts } from "./stock-detail";
+import { currentPlan, generatePlan, planKey, reusablePlan } from "./daily-plan";
+import { akshareQuotes } from "./akshare";
+import { screen } from "./screen";
+import { randomUUID } from "node:crypto";
+import { book, update, audit, expire, get, put, settledDay } from "./storage";
+import { consult, type Choice } from "./agent";
+import { market, fresh, continuous } from "./market";
+import { capitalSplit, ledgerView, buyCapacity } from "../../shared/ledger";
+import { shDay, type Quote, type Book } from "../../shared/types";
+
+function assessment(q: Quote, b: Book) {
+  const p = ledgerView(b.ledger, settledDay()).positions.find(
+    (x) => x.code === q.code,
+  );
+  const breakout =
+    q.ma !== null &&
+    q.price > q.ma &&
+    q.relative !== null &&
+    q.relative > 0 &&
+    q.rvol !== null &&
+    q.rvol >= 1.3;
+  const risk = !!p && q.atr !== null && q.price <= Number(p.cost) - 2 * q.atr;
+  const concentrated =
+    b.settings.budgetMode !== "auto" &&
+    b.settings.budgetMode !== "simple" &&
+    !!p &&
+    q.price * p.shares > Number(b.settings.perStock);
+  const weak =
+    !!p &&
+    q.ma !== null &&
+    q.price < q.ma &&
+    q.relative !== null &&
+    q.relative < 0;
+  const sell = risk || weak || concentrated;
+  return {
+    buy: breakout && !sell,
+    sell,
+    risk,
+    reason: risk
+      ? "现价低于持仓成本减两倍 ATR"
+      : concentrated
+        ? "单股市值超出已设上限"
+        : weak
+          ? "价格低于均线且弱于行业"
+          : breakout
+            ? "日线趋势向上、强于行业且同段放量"
+            : "等待趋势与量价确认",
+  };
+}
+export class Monitor {
+  running = false;
+  quotes: Quote[] = [];
+  message = "未启动";
+  lastPoll = "";
+  lastAnalysis = "";
+  scanMessage = "";
+  private timer?: ReturnType<typeof setInterval>;
+  private epoch = 0;
+  private screenedDay = "";
+  private screening = false;
+  private next = 0;
+  private polling = false;
+  private calendarPending = false;
+  private replayed = false;
+  lastGoodPoll = 0;
+  private analyzing = false;
+  private abort?: AbortController;
+  private seen = new Map<string, string>();
+  planning = false;
+  planMessage = "";
+  private retryPlanAt = 0;
+  private planJob?: Promise<void>;
+  requestPlan(force = false) {
+    const b = book();
+    if (b.settings.feed !== "akshare") return;
+    if (this.planning) return this.planJob;
+    if (!force && (Date.now() < this.retryPlanAt || reusablePlan(b))) return;
+    const epoch = this.epoch;
+    this.planning = true;
+    this.planMessage = "正在准备预案";
+    return (this.planJob = generatePlan(
+      () => epoch === this.epoch,
+      (msg) => {
+        if (epoch === this.epoch) this.planMessage = msg;
+      },
+      force,
+    )
+      .then(() => {
+        if (epoch === this.epoch) this.planMessage = "预案已更新";
+      })
+      .catch((err) => {
+        if (epoch === this.epoch) {
+          this.retryPlanAt = Date.now() + 300000;
+          this.planMessage =
+            err instanceof Error && !err.message.includes("Command failed")
+              ? err.message
+              : "全市场行情暂时不可用，请稍后重新生成";
+        }
+      })
+      .finally(() => {
+        this.planning = false;
+      }));
+  }
+  reset(stop = false) {
+    this.epoch++;
+    this.planMessage = "";
+    this.retryPlanAt = 0;
+    this.abort?.abort();
+    this.seen.clear();
+    this.next = 0;
+    this.screenedDay = "";
+    if (stop) {
+      this.running = false;
+      clearInterval(this.timer);
+      this.timer = undefined;
+      this.message = "已暂停";
+      this.lastAnalysis = "";
+      this.scanMessage = "";
+    }
+  }
+  start() {
+    if (this.running) return;
+    this.running = true;
+    this.next = 0;
+    this.message = "等待行情";
+    this.timer = setInterval(() => {
+      void this.tick();
+    }, 1000);
+    this.timer.unref();
+    void this.tick();
+  }
+  async tick() {
+    if (!this.running || this.polling || Date.now() < this.next) return;
+    const b = book(),
+      s = b.settings,
+      epoch = this.epoch;
+    const clock = tradingClock();
+    if (s.feed !== "demo") {
+      if (this.calendarPending) return;
+      this.calendarPending = true;
+      let open;
+      try {
+        open = await exchangeOpen();
+      } finally {
+        this.calendarPending = false;
+      }
+      if (epoch !== this.epoch || !this.running) return;
+      if (
+        !open ||
+        (!clock.session && (this.replayed || s.feed !== "akshare"))
+      ) {
+        this.next = Date.now() + 15000;
+        return;
+      }
+      if (!clock.session) this.replayed = true;
+    }
+    if (s.feed === "akshare" && clock.session) this.requestPlan();
+    const screenKey = shDay();
+    if (
+      s.feed !== "akshare" &&
+      !this.screening &&
+      s.autoPool &&
+      s.universe.length &&
+      this.screenedDay !== screenKey &&
+      (s.feed === "demo" ||
+        new Date(Date.now() + 8 * 3600000).getUTCHours() >= 8)
+    ) {
+      this.screenedDay = screenKey;
+      this.screening = true;
+      this.scanMessage = "正在筛选候选股票";
+      void screen(() => this.running && epoch === this.epoch)
+        .then((n) => {
+          if (epoch === this.epoch)
+            this.scanMessage = "最近初选新增 " + n + " 只";
+        })
+        .catch((e) => {
+          if (epoch === this.epoch) this.scanMessage = e.message;
+        })
+        .finally(() => {
+          this.screening = false;
+        });
+    }
+    if (s.feed === "live" && !continuous()) {
+      this.message = "非连续竞价时段，等待开盘";
+      this.next = Date.now() + 10000;
+      return;
+    }
+    const codes = [
+      ...new Set([
+        ...(s.feed === "akshare"
+          ? (currentPlan()?.buys || []).map((p) => p.code)
+          : []),
+        ...b.pool.map((p) => p.code),
+        ...ledgerView(b.ledger, settledDay()).positions.map((p) => p.code),
+        ...(s.autoPool && s.feed !== "akshare" ? s.universe : []),
+      ]),
+    ];
+    if (!codes.length) {
+      this.message = "请先添加股票或开启自动选股";
+      return;
+    }
+    this.polling = true;
+    const research = s.feed === "akshare";
+    this.next =
+      Date.now() + (research ? (clock.session ? 60 : 15) : s.interval) * 1000;
+    try {
+      const received = research
+        ? await akshareQuotes(codes)
+        : await market(codes, s, get("token") || "");
+      if (epoch !== this.epoch) return;
+      this.quotes = received;
+      this.lastPoll = new Date().toISOString();
+      if (
+        received.length === codes.length &&
+        received.every(
+          (q) =>
+            !q.warnings.length &&
+            Date.now() - Date.parse(q.at) >= 0 &&
+            Date.now() - Date.parse(q.at) <= (research ? 360000 : 60000),
+        )
+      )
+        this.lastGoodPoll = Date.now();
+      if (research) {
+        if (
+          received.some(
+            (q) => q.bars.at(-1)?.t.startsWith(shDay()) && !q.warnings.length,
+          )
+        )
+          put("verifiedTradingDay", shDay());
+        const plan = currentPlan();
+        recordPriceAlerts(
+          received,
+          plan?.key === planKey(book()) ? plan?.buys[0] : undefined,
+        );
+        if (tradingClock().session && marketOpen(Date.now())) {
+          const state = book(),
+            account = ledgerView(state.ledger, settledDay());
+          const view = this.view(state, account);
+          for (const q of view.quotes) {
+            const cue = actionCue(
+              { book: state, account, monitor: view },
+              q.code,
+            );
+            if (!cue.ready || !cue.qty || !cue.side) continue;
+            const price =
+              cue.price === "在券商核对现价"
+                ? q.price.toFixed(2) + " 元（持仓保护线触发）"
+                : cue.price!;
+            const key = ["signal", shDay(), q.code].join("/");
+            const line =
+              cue.side === "买入"
+                ? plan?.buys.find((x) => x.code === q.code)?.stop
+                : q.protectionQty
+                  ? sellReferences(
+                      state.ledger,
+                      q,
+                      marks(q.code),
+                      account.positions.find((x) => x.code === q.code)
+                        ?.available || 0,
+                    ).find((x) => x.reached)?.target
+                  : q.holdingStops?.[0];
+            enqueueSignal(
+              key,
+              signalText(cue.side, q.code, price, cue.qty, q.at, q.price, line),
+              Date.parse(q.at) + 360000,
+            );
+          }
+        }
+        this.message = continuous()
+          ? "盘中研究 · 等待已收盘的 5 分钟 K 线"
+          : "非连续竞价时段 · 最近交易日回看";
+        return;
+      }
+      const valid = received.filter((q) => fresh(q, s.feed === "demo"));
+      if (s.feed === "live" && valid.length) put("verifiedTradingDay", shDay());
+      const stale = (i: Book["ideas"][number]) => {
+        const q = valid.find((x) => x.code === i.code);
+        return (
+          i.status === "有效" &&
+          (!q || q.price < i.low || q.price > i.high || Date.now() > i.until)
+        );
+      };
+      if (book().ideas.some(stale))
+        update((b) => {
+          for (const i of b.ideas) if (stale(i)) i.status = "已失效";
+        });
+      this.message = valid.length ? "行情监控中" : "当前行情已过期";
+      if (!this.analyzing && valid.length) void this.evaluate(valid, epoch);
+    } catch (e) {
+      if (epoch === this.epoch) {
+        this.message = e instanceof Error ? e.message : "行情连接失败";
+        this.quotes = [];
+        if (book().ideas.some((i) => i.status === "有效")) update(expire);
+      }
+    } finally {
+      this.polling = false;
+    }
+  }
+  async evaluate(valid: Quote[], epoch: number) {
+    const b = book(),
+      s = b.settings,
+      ac = ledgerView(b.ledger, settledDay());
+    const signal = valid.map((q) => {
+      const a = assessment(q, b),
+        inPool = b.pool.some((p) => p.code === q.code),
+        owned = ac.positions.some((p) => p.code === q.code);
+      const action = a.sell
+        ? "sell"
+        : a.buy && inPool
+          ? "buy"
+          : a.buy && !owned && s.autoPool
+            ? "add"
+            : "hold";
+      const key = [q.bars.at(-1)?.t, action, q.news[0]?.title].join("|");
+      return { q, a, action, key, inPool, owned };
+    });
+    const changed = signal.filter((x) => this.seen.get(x.q.code) !== x.key);
+    if (!changed.length) return;
+    for (const x of changed) this.seen.set(x.q.code, x.key);
+    const actionable = changed.filter(
+      (x) => x.action !== "hold" || x.q.news.length,
+    );
+    if (!actionable.length) return;
+    this.analyzing = true;
+    this.abort = new AbortController();
+    try {
+      const choices: Choice[] =
+        s.analyst === "codex"
+          ? await consult(
+              {
+                account: ac,
+                limits:
+                  s.budgetMode === "auto"
+                    ? {
+                        total: s.budget,
+                        single: capitalSplit(ac, s.budget).allowance,
+                      }
+                    : s.budgetMode === "simple"
+                      ? { single: s.tradeAmount ?? s.single }
+                      : s,
+                stocks: actionable.map(({ q, a, action }) => ({
+                  code: q.code,
+                  price: q.price,
+                  at: q.at,
+                  ma20: q.ma,
+                  atr14: q.atr,
+                  relativeVolume: q.rvol,
+                  industryStrength: q.relative,
+                  news: q.news,
+                  signal: a,
+                  allowedAction: action,
+                })),
+              },
+              this.abort.signal,
+            )
+          : actionable.map((x) => ({
+              code: x.q.code,
+              action: x.action as Choice["action"],
+              reason: x.a.reason,
+              condition: x.a.sell
+                ? "复核持仓风险和可卖股数"
+                : "等待下一根已完成 K 线确认趋势与量能",
+            }));
+      if (epoch !== this.epoch || !this.running) return;
+      this.lastAnalysis = new Date().toISOString();
+      update((state) => {
+        const account = ledgerView(state.ledger, settledDay()),
+          now = Date.now(),
+          at = new Date(now).toISOString();
+        const quotes = this.quotes.filter((q) =>
+          fresh(q, s.feed === "demo", now),
+        );
+        const marks = Object.fromEntries(quotes.map((q) => [q.code, q.price]));
+        const visited = new Set<string>();
+        for (const ch of choices) {
+          const original = actionable.find((x) => x.q.code === ch.code),
+            q = quotes.find((v) => v.code === ch.code);
+          if (
+            !original ||
+            !q ||
+            visited.has(ch.code) ||
+            !fresh(original.q, s.feed === "demo", now)
+          )
+            continue;
+          if (original.q.news[0]?.url !== q.news[0]?.url) continue;
+          const eventWatch =
+            ch.action === "hold" &&
+            q.news.length > 0 &&
+            (original.owned || original.inPool);
+          if (ch.action !== original.action && !eventWatch) continue;
+          if (ch.action === "hold" && !eventWatch) continue;
+          visited.add(ch.code);
+          const a = assessment(q, state);
+          if (
+            (ch.action === "sell" && !a.sell) ||
+            ((ch.action === "buy" || ch.action === "add") && !a.buy)
+          )
+            continue;
+          const origin = s.analyst === "codex" ? "Codex" : "规则演示";
+          if (ch.action === "add") {
+            if (
+              state.pool.some((x) => x.code === q.code) ||
+              state.pool.filter((x) => x.source !== "个人").length >= s.poolCap
+            )
+              continue;
+            state.pool.push({
+              code: q.code,
+              name: q.name,
+              source: origin,
+              at,
+              price: q.price,
+              reason: ch.reason,
+              watch: ch.condition,
+            });
+            audit(state, "加入观察 · " + q.code + " · " + ch.reason);
+            continue;
+          }
+          if (
+            state.ideas.some(
+              (i) =>
+                i.code === q.code &&
+                (i.side === ch.action || i.side === "watch") &&
+                i.status === "有效",
+            )
+          )
+            continue;
+          const width = Math.max(
+            0.01,
+            Math.min(q.price * 0.01, (q.atr ?? q.price * 0.01) * 0.2),
+          );
+          const low = +(original.q.price - width).toFixed(2),
+            high = +(original.q.price + width).toFixed(2);
+          if (q.price < low || q.price > high) continue;
+          const pos = account.positions.find((p) => p.code === q.code);
+          if (
+            s.budgetMode === "auto" &&
+            ch.action === "buy" &&
+            (state.ideas.some(
+              (i) => i.side === "buy" && shDay(Date.parse(i.at)) === shDay(now),
+            ) ||
+              state.ledger.some(
+                (e) =>
+                  e.type === "fill" &&
+                  !e.void &&
+                  e.fill.side === "buy" &&
+                  shDay(Date.parse(e.at)) === shDay(now),
+              ))
+          )
+            continue;
+          const reserved = state.ideas
+            .filter(
+              (i) => i.status === "有效" && i.side === "buy" && i.until > now,
+            )
+            .reduce((sum, i) => sum + i.qty * i.high * 1.001 + 5, 0);
+          const remaining = {
+            ...account,
+            cash: Math.max(0, Number(account.cash) - reserved).toFixed(2),
+          };
+          const limits = {
+            ...s,
+            budget: Math.max(0, Number(s.budget) - reserved).toFixed(2),
+          };
+          let qty = eventWatch
+            ? 0
+            : ch.action === "buy"
+              ? buyCapacity(remaining, q.code, high, marks, limits)
+              : (pos?.available ?? 0);
+          if (ch.action === "buy" && !qty) continue;
+          if (ch.action === "sell" && qty >= 200)
+            qty = Math.floor(qty / 200) * 100;
+          const ideaId = randomUUID();
+          state.ideas.push({
+            id: ideaId,
+            code: q.code,
+            side: qty ? (ch.action === "sell" ? "sell" : "buy") : "watch",
+            qty,
+            reason: ch.reason,
+            trigger: a.reason,
+            at,
+            quoteAt: q.at,
+            low,
+            high,
+            until: now + 300000,
+            status: "有效",
+            source:
+              origin + " / " + (s.feed === "demo" ? "合成行情" : "Tushare"),
+            evidence: JSON.stringify({
+              ma20: q.ma,
+              atr14: q.atr,
+              rvol: q.rvol,
+              relative: q.relative,
+              industry: q.industry,
+              news: q.news,
+              condition: ch.condition,
+            }),
+          });
+          if (
+            s.feed === "live" &&
+            qty > 0 &&
+            (ch.action === "buy" || ch.action === "sell")
+          ) {
+            enqueueSignal(
+              ["signal", shDay(now), q.code].join("/"),
+              signalText(
+                ch.action === "buy" ? "买入" : "卖出",
+                q.code,
+                low.toFixed(2) + "–" + high.toFixed(2) + " 元",
+                qty,
+                q.at,
+                q.price,
+                q.atr != null
+                  ? Number(
+                      (
+                        (ch.action === "buy" ? high : Number(pos?.cost || 0)) -
+                        2 * q.atr
+                      ).toFixed(2),
+                    )
+                  : null,
+              ),
+              now + 300000,
+            );
+          }
+        }
+      });
+    } catch (e) {
+      if (this.epoch === epoch) {
+        this.message = e instanceof Error ? e.message : "分析失败";
+        this.lastAnalysis = this.message;
+      }
+    } finally {
+      this.analyzing = false;
+    }
+  }
+  view(b: Book, account: ReturnType<typeof ledgerView>) {
+    const quotes = this.quotes.map((q) => {
+      const held = account.positions.find((p) => p.code === q.code);
+      if (b.settings.feed !== "akshare" || !held) return q;
+      const exits = sellReferences(b.ledger, q, marks(q.code), held.available);
+      const holdingStops = [
+        ...new Set(
+          exits.map((x) => x.nextLine).filter((p): p is number => p != null),
+        ),
+      ].sort((a, b) => b - a);
+      return {
+        ...q,
+        holdingStops,
+        protectionQty: exits.reduce(
+          (n, x) => n + (x.reached ? x.tradable : 0),
+          0,
+        ),
+      };
+    });
+    return {
+      scanMessage: this.scanMessage,
+      plan: currentPlan()?.key === planKey(b) ? currentPlan() : null,
+      planning: this.planning,
+      planMessage: this.planMessage,
+      running: this.running,
+      analyzing: this.analyzing,
+      quotes,
+      message: this.message,
+      lastPoll: this.lastPoll,
+      lastAnalysis: this.lastAnalysis,
+    };
+  }
+}
+const runtime = globalThis as typeof globalThis & { ashareMonitor?: Monitor };
+export const monitor = (runtime.ashareMonitor ??= new Monitor());

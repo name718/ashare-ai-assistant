@@ -1,0 +1,389 @@
+import { stockDetail, stockAlerts } from "../utils/stock-detail";
+import { accountPerformance } from "../utils/performance";
+import {
+  randomBytes,
+  scryptSync,
+  timingSafeEqual,
+  createHash,
+  randomUUID,
+} from "node:crypto";
+import { z } from "zod";
+import {
+  db,
+  get,
+  put,
+  book,
+  update,
+  expire,
+  audit,
+  settledDay,
+} from "../utils/storage";
+import {
+  enableMonitoring,
+  pauseMonitoring,
+  runtimeStatus,
+  validCli,
+} from "../utils/control";
+import { cancelPending } from "../utils/dichat";
+import { monitor } from "../utils/engine";
+import { testConnection, agentLabel } from "../utils/agent";
+import { query } from "../utils/market";
+import { catalog, shDay, type Account } from "../../shared/types";
+import { ledgerView, tradeSecond } from "../../shared/ledger";
+
+const code = z
+  .string()
+  .regex(/^(60[0135]|00[0-3])\d{3}$/, "请输入沪深主板六位代码");
+const amount = z.string().regex(/^\d{1,10}(\.\d{1,2})?$/, "金额最多两位小数");
+const price = z
+  .string()
+  .regex(/^\d{1,7}(\.\d{1,6})?$/, "价格最多六位小数")
+  .refine((v) => Number(v) > 0, "价格须大于零");
+const count = z.number().int().min(0).max(100000000);
+const position = z
+  .object({ code, shares: count.min(1), available: count, cost: price })
+  .refine((p) => p.available <= p.shares, "可卖数量不能超过持股数");
+const settings = z.object({
+  hideReportAmounts: z.boolean().optional(),
+  budgetMode: z.enum(["auto", "simple", "custom"]).optional(),
+  tradeAmount: amount.optional(),
+  budget: amount,
+  single: amount,
+  perStock: amount,
+  interval: z.number().int().min(5).max(300),
+  poolCap: z.number().int().min(1).max(40),
+  autoPool: z.boolean(),
+  universe: z.array(code).max(40),
+  feed: z.enum(["demo", "live", "akshare"]),
+  analyst: z.enum(["codex", "rules"]),
+});
+const sessions = new Map<string, number>();
+let failed: number[] = [];
+const hash = (s: string) => createHash("sha256").update(s).digest("hex");
+export default defineEventHandler(async (event) => {
+  setHeader(event, "Cache-Control", "no-store");
+  const action = getRouterParam(event, "action"),
+    method = getMethod(event);
+  const host = getHeader(event, "host") || "";
+  if (!/^(127\.0\.0\.1|localhost)(:\d+)?$/.test(host))
+    throw createError({ statusCode: 403, statusMessage: "Local access only" });
+  if (
+    method === "POST" &&
+    (getHeader(event, "origin") !== "http://" + host ||
+      !getHeader(event, "content-type")?.startsWith("application/json"))
+  )
+    throw createError({ statusCode: 403, statusMessage: "Invalid origin" });
+  const cookie = getCookie(event, "assistant_session") || "",
+    authenticated = (sessions.get(hash(cookie)) ?? 0) > Date.now();
+  if (action === "session" && method === "GET") return { authenticated };
+  if (action === "login" && method === "POST") {
+    failed = failed.filter((t) => Date.now() - t < 60000);
+    if (failed.length >= 8)
+      throw createError({
+        statusCode: 429,
+        statusMessage: "Please retry after a minute",
+      });
+    const credentials = z
+      .object({
+        user: z.string().trim().min(1).max(60),
+        password: z.string().min(8).max(128),
+      })
+      .strict()
+      .safeParse(await readBody(event));
+    if (!credentials.success)
+      throw createError({
+        statusCode: 400,
+        message: "请填写用户名和至少 8 位密码",
+      });
+    const { user, password } = credentials.data;
+    const record = get("identity");
+    const identity = record ? JSON.parse(record) : null;
+    if (
+      !identity ||
+      !timingSafeEqual(
+        scryptSync(password, identity.salt, 64),
+        Buffer.from(identity.digest, "hex"),
+      ) ||
+      identity.user !== user
+    ) {
+      failed.push(Date.now());
+      throw createError({ statusCode: 401, message: "用户名或密码错误" });
+    }
+    const key = randomBytes(32).toString("hex");
+    sessions.set(hash(key), Date.now() + 12 * 3600000);
+    setCookie(event, "assistant_session", key, {
+      httpOnly: true,
+      sameSite: "strict",
+      path: "/",
+      maxAge: 43200,
+    });
+    return { ok: true };
+  }
+  const cli =
+    !!action &&
+    ["status", "start", "pause"].includes(action) &&
+    validCli(getHeader(event, "x-guanshi-cli") || "");
+  if (!authenticated && !cli)
+    throw createError({ statusCode: 401, message: "请登录" });
+  if (action === "status" && method === "GET") return runtimeStatus();
+  if (action === "stock" && method === "GET") {
+    const symbol = code.safeParse(getQuery(event).code);
+    if (!symbol.success)
+      throw createError({ statusCode: 400, message: "请输入沪深主板股票代码" });
+    if (book().settings.feed !== "akshare")
+      throw createError({
+        statusCode: 400,
+        message: "请在系统设置中选择 AKShare 免费行情",
+      });
+    try {
+      return await stockDetail(symbol.data);
+    } catch {
+      throw createError({
+        statusCode: 503,
+        message: "个股行情暂不可用，请稍后重试",
+      });
+    }
+  }
+  if (action === "performance" && method === "GET")
+    return accountPerformance(book());
+  if (action === "state" && method === "GET") {
+    const b = book(),
+      now = Date.now();
+    for (const i of b.ideas)
+      if (i.status === "有效" && (i.until < now || !monitor.running))
+        i.status = "已失效";
+    const account = ledgerView(b.ledger, settledDay());
+    return {
+      alerts: stockAlerts(),
+      book: b,
+      account,
+      monitor: monitor.view(b, account),
+      agentDriver: agentLabel(),
+      hasToken: !!get("token"),
+    };
+  }
+  if (method !== "POST") throw createError({ statusCode: 405 });
+  const body = (await readBody(event)) || {};
+  try {
+    if (action === "logout") {
+      sessions.delete(hash(cookie));
+      deleteCookie(event, "assistant_session", { path: "/" });
+      return { ok: true };
+    }
+    if (action === "start") {
+      enableMonitoring();
+      return { ok: true };
+    }
+    if (action === "plan") {
+      monitor.requestPlan(true);
+      return { ok: true };
+    }
+    if (action === "pause") {
+      pauseMonitoring();
+      return { ok: true };
+    }
+    if (action === "agent-test") {
+      await testConnection();
+      return { ok: true };
+    }
+    if (action === "search") {
+      const term = z.string().trim().min(1).max(30).parse(body.term);
+      let items = Object.entries(catalog).map(([code, name]) => ({
+        code,
+        name,
+      }));
+      if (get("token") && book().settings.feed === "live") {
+        const data = await query(
+          get("token")!,
+          "stock_basic",
+          { list_status: "L", market: "主板" },
+          "symbol,name",
+          3600000,
+        );
+        items = data
+          .map((r) => ({ code: String(r.symbol), name: String(r.name) }))
+          .filter((p) => code.safeParse(p.code).success);
+      }
+      return {
+        items: items
+          .filter((p) => p.code.includes(term) || p.name.includes(term))
+          .slice(0, 20),
+      };
+    }
+    const id = z.uuid().parse(body.requestId),
+      fingerprint = hash(action + JSON.stringify(body));
+    const past = db
+      .prepare("SELECT fingerprint FROM requests WHERE id=?")
+      .get(id);
+    if (past) {
+      if (past.fingerprint !== fingerprint) throw Error("请求编号重复");
+      return { ok: true };
+    }
+    update((b) => {
+      if (body.revision !== b.version) throw Error("数据已更新，请刷新后重试");
+      const now = new Date().toISOString();
+      switch (action) {
+        case "confirm-cash": {
+          const cash = amount.parse(body.cash);
+          const account = {
+            ...ledgerView(b.ledger, settledDay()),
+            cash,
+            date: shDay(),
+          };
+          b.ledger.push({
+            id,
+            at: now,
+            type: "account",
+            cashOnly: true,
+            account,
+          });
+          b.cashConfirmed = true;
+          audit(b, "核对实际可用现金");
+          break;
+        }
+        case "auto-budget": {
+          b.settings.budget = amount.parse(body.total);
+          b.settings.budgetMode = "auto";
+          audit(b, "启用自动分配 · 总投入 " + b.settings.budget + " 元");
+          break;
+        }
+        case "account": {
+          b.cashConfirmed = true;
+          const data = z
+            .object({ cash: amount, positions: z.array(position).max(150) })
+            .parse(body);
+          if (
+            new Set(data.positions.map((p) => p.code)).size !==
+            data.positions.length
+          )
+            throw Error("持仓代码重复");
+          const account: Account = { ...data, date: shDay() };
+          b.ledger.push({ id, at: now, type: "account", account });
+          audit(b, "手动校正资金及持仓");
+          break;
+        }
+        case "fill": {
+          const f = z
+            .object({
+              code,
+              side: z.enum(["buy", "sell"]),
+              qty: count.min(1),
+              price,
+              fee: amount,
+              at: z.iso.datetime({ offset: true }),
+              idea: z.string().optional(),
+            })
+            .parse(body);
+          if (Date.parse(f.at) > Date.now() + 1000)
+            throw Error("成交时间不能在未来");
+          const last = b.ledger.filter((e) => e.type === "account").at(-1);
+          if (!last || tradeSecond(f.at) < tradeSecond(last.at))
+            throw Error(
+              "成交时间须在最近账户快照之后，较早的成交请通过账户校正处理",
+            );
+          if (f.idea) {
+            const i = b.ideas.find((v) => v.id === f.idea);
+            if (
+              !i ||
+              i.code !== f.code ||
+              i.side !== f.side ||
+              tradeSecond(f.at) < tradeSecond(i.at)
+            )
+              throw Error("成交与关联建议不匹配");
+          }
+          b.ledger.push({ id, at: f.at, type: "fill", fill: f });
+          ledgerView(b.ledger, settledDay());
+          audit(b, "登记实际成交 · " + f.code + " · " + f.qty + " 股");
+          break;
+        }
+        case "void": {
+          const e = b.ledger.find((e) => e.id === body.id);
+          if (!e || e.type !== "fill" || e.void) throw Error("该成交不可撤销");
+          e.void = true;
+          ledgerView(b.ledger, settledDay());
+          audit(b, "撤销误录成交 · " + e.fill.code);
+          break;
+        }
+        case "pool-add": {
+          const symbol = code.parse(body.code);
+          if (b.pool.some((p) => p.code === symbol))
+            throw Error("已在股票池中");
+          b.pool.push({
+            code: symbol,
+            name: z
+              .string()
+              .max(40)
+              .parse(body.name || catalog[symbol] || symbol),
+            at: now,
+            price: monitor.quotes.find((q) => q.code === symbol)?.price ?? null,
+            source: "个人",
+            reason: "手动加入",
+            watch: "持续跟踪量价和行业变化",
+          });
+          audit(b, "手动入池 · " + symbol);
+          break;
+        }
+        case "pool-remove": {
+          const symbol = code.parse(body.code);
+          b.pool = b.pool.filter((p) => p.code !== symbol);
+          audit(b, "移出股票池 · " + symbol);
+          break;
+        }
+        case "simple-budget": {
+          b.settings.tradeAmount = amount.parse(body.amount);
+          b.settings.budgetMode = "simple";
+          audit(b, "启用简易预算 · 每次最多 " + b.settings.tradeAmount + " 元");
+          break;
+        }
+        case "settings": {
+          const cfg = settings.parse(body.settings);
+          if (cfg.feed === "live" && cfg.analyst === "rules")
+            throw Error("规则演示仅用于合成行情");
+          if (body.token)
+            put("token", z.string().trim().min(3).max(512).parse(body.token));
+          if (body.clearToken === true) put("token", "");
+          if (monitor.running && cfg.feed === "live" && !get("token"))
+            throw Error("请先设置行情令牌");
+          b.settings = cfg;
+          audit(b, "更新策略与数据源配置");
+          break;
+        }
+        case "ignore": {
+          const i = b.ideas.find((i) => i.id === body.id);
+          if (!i) throw Error("找不到建议");
+          i.status = "已忽略";
+          audit(b, "忽略建议 · " + i.code);
+          break;
+        }
+        default:
+          throw Error("未知操作");
+      }
+      if (action !== "ignore") expire(b);
+      db.prepare("INSERT INTO requests VALUES(?,?)").run(id, fingerprint);
+    });
+    if (action !== "ignore") {
+      cancelPending();
+      monitor.reset();
+      if (action === "settings") monitor.quotes = [];
+      if (
+        action === "fill" &&
+        body.side === "buy" &&
+        body.watchExit === true &&
+        book().settings.feed === "akshare"
+      )
+        enableMonitoring();
+    }
+    return { ok: true };
+  } catch (err) {
+    throw createError({
+      statusCode: 400,
+      message:
+        err instanceof z.ZodError
+          ? "输入无效：" +
+            err.issues.map((i) => i.path.join(".") + " " + i.message).join("，")
+          : err instanceof Error
+            ? err.message
+            : "请求失败",
+    });
+  }
+});

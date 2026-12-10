@@ -1,0 +1,69 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { netHistory, closedTradeStats } from "../shared/account-review.ts";
+import type { Entry } from "../shared/types.ts";
+const code = "601000",
+  time = (d: number) => "2026-12-" + String(d).padStart(2, "0") + "T03:00:00Z";
+const open: Entry = {
+  type: "account",
+  id: "a",
+  at: time(1),
+  account: {
+    cash: "500",
+    date: "2026-12-01",
+    positions: [{ code, cost: "5", shares: 100, available: 100 }],
+  },
+};
+function fill(
+  d: number,
+  side: "buy" | "sell",
+  qty: number,
+  price: string,
+  idea?: string,
+): Entry {
+  return {
+    id: "f" + d,
+    type: "fill",
+    at: time(d),
+    fill: { at: time(d), side, qty, price, fee: "2", code, idea },
+  };
+}
+test("净值按同日起算，资金校正和缺价不制造回撤", () => {
+  const dates = [1, 2, 3, 4].map((d) => time(d).slice(0, 10));
+  const quotes = Object.fromEntries(
+    dates.map((day, i) => [day, { time: day + " 15:00:00", price: 5 - i }]),
+  );
+  const index = dates.map((day, i) => ({ day, close: 200 + i }));
+  const original = netHistory([open], { [code]: quotes }, index, dates[0]!);
+  assert.equal(original.curve.at(-1)?.account, 0.7);
+  assert.ok(Math.abs(original.drawdown! - 30) < 1e-9);
+  const reset = netHistory(
+    [open, { ...open, at: time(3), cashOnly: true }],
+    { [code]: quotes },
+    index,
+    dates[0]!,
+  );
+  assert.equal(reset.curve[0]?.day, dates[2]);
+  assert.equal(reset.curve[0]?.index, 1);
+  delete quotes[dates[2]!];
+  assert.equal(
+    netHistory([open], { [code]: quotes }, index, dates[0]!).drawdown,
+    null,
+  );
+});
+test("卖出先扣快照仓，再按批次结算，按开仓关联归因", () => {
+  const e = [
+    open,
+    fill(2, "buy", 200, "5", "id"),
+    fill(3, "buy", 100, "5"),
+    fill(4, "sell", 200, "6"),
+  ];
+  assert.equal(closedTradeStats(e).linked.count, 0);
+  const stats = closedTradeStats([
+    ...e,
+    fill(5, "sell", 100, "6"),
+    fill(6, "sell", 100, "4"),
+  ]);
+  assert.deepEqual(stats.linked, { count: 1, winRate: 100, ratio: null });
+  assert.deepEqual(stats.manual, { count: 1, winRate: 0, ratio: null });
+});
