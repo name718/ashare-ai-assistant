@@ -1,5 +1,5 @@
 import { Decimal } from "decimal.js";
-import { shDay, type Candle, type Entry } from "#desk/types";
+import { shDay, type Candle, type Entry, type DailySource } from "#desk/types";
 import { tradeSecond } from "#desk/ledger";
 
 export type Mark = {
@@ -9,7 +9,7 @@ export type Mark = {
   daily?: Candle;
   adjusted?: Candle;
   adjustedAsOf?: string;
-  dailySource?: "腾讯日线" | "分钟汇总";
+  dailySource?: DailySource | "分钟汇总";
 };
 export type History = Record<string, Record<string, Mark>>;
 export type DayReturn = { day: string; value: number | null; note: string };

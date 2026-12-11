@@ -49,6 +49,8 @@ export type Story = {
   url: string;
   excerpt?: string;
 };
+export const dailySources = ["腾讯日线", "新浪日线", "东方财富日线"] as const;
+export type DailySource = (typeof dailySources)[number];
 export type Quote = {
   code: string;
   name: string;
@@ -56,10 +58,11 @@ export type Quote = {
   price: number;
   livePrice?: number;
   liveAt?: string;
+  spotSource?: string;
   prev: number | null;
   barSource?: string;
   dailyAmount?: number;
-  dailySource?: "腾讯日线" | "分钟汇总";
+  dailySource?: DailySource | "分钟汇总";
   holdingStops?: number[];
   protectionQty?: number;
   indicatorDay?: string | null;

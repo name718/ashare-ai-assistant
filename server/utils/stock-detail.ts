@@ -137,6 +137,7 @@ export async function stockDetail(code: string) {
     day,
     at: q.at,
     price: q.price,
+    spotSource: q.spotSource,
     livePrice: q.livePrice ?? q.price,
     liveAt: q.liveAt ?? q.at,
     basis,

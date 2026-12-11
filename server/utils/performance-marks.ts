@@ -1,6 +1,6 @@
 import { mergeSessions } from "../../shared/session-history";
 import { get, put } from "./storage";
-import type { Candle } from "../../shared/types";
+import type { Candle, DailySource } from "../../shared/types";
 import type { Mark } from "../../shared/performance";
 const key = (code: string) => "pnl-bars:" + code;
 export function marks(code: string): Record<string, Mark> {
@@ -13,6 +13,7 @@ export function saveDailyMarks(
   official: Candle[],
   adjusted: Candle[],
   asOf: string,
+  provider?: DailySource,
 ) {
   const previous = get(key(code)) || "{}";
   const saved = mergeSessions(
@@ -21,6 +22,7 @@ export function saveDailyMarks(
     official,
     adjusted,
     asOf,
+    provider,
   );
   const value = JSON.stringify(saved);
   if (value !== previous) put(key(code), value);

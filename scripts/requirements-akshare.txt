@@ -1,1 +1,2 @@
 akshare==1.20.76
+baostock==0.9.4

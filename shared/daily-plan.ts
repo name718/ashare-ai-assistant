@@ -54,6 +54,7 @@ export type DailyPlan = {
     review?: RiskReview;
   }[];
   marketWarning?: string;
+  reviewWarning?: string;
   marketTrend?: import("./stock-risk").MarketTrend;
   breadth?: { advancers: number; decliners: number; ratio: number };
 };

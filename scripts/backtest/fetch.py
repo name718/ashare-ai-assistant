@@ -9,6 +9,8 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import date, timedelta
 from pathlib import Path
 import akshare as ak
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from history_source import history
 
 def save(path, obj):
     temp = path.with_suffix(".tmp")
@@ -44,14 +46,15 @@ def main():
         data={"spec":spec,"snapshot":date.today().isoformat(),"listed":len(codes),"codes":sample}
         save(manifest,data)
     if not (a.directory/"index.json").exists():
-        save(a.directory/"index.json",records(ak.index_zh_daily_tx("sh000300",warm,end)))
+        save(a.directory/"index.json",records(history("sh000300",warm,end,index=True)[0]))
     def stock(code):
         path=a.directory/(code+".json")
         if path.exists():return
         for attempt in range(2):
             try:
-                raw=records(ak.stock_zh_a_hist_tx(code,warm,end,""))
-                adj={b["date"]:b for b in records(ak.stock_zh_a_hist_tx(code,warm,end,"qfq"))}
+                raw_frame, adj_frame = history(code,warm,end,pair=True)
+                raw=records(raw_frame)
+                adj={b["date"]:b for b in records(adj_frame)}
                 if not raw or any(b["date"] not in adj for b in raw): raise ValueError("missing adjusted dates")
                 rows=[{**b,"ac":adj[b["date"]]["close"],"ah":adj[b["date"]]["high"],"al":adj[b["date"]]["low"]} for b in raw]
                 save(path,rows)

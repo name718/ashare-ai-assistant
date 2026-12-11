@@ -113,7 +113,7 @@ export function actionCue(view: Desk, only?: string, now = Date.now()): Cue {
     return {
       text: m.planning
         ? "正在分析，等这轮结果再决定。"
-        : "还没有本轮计划，点「选股」生成。",
+        : "还没有本轮计划，点「重新分析」生成。",
     };
   const prefix = live ? "" : "休市回看。";
   if (!m.plan.marketTrend) return { text: prefix + "大盘行情待更新，先观察。" };

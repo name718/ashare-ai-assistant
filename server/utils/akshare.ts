@@ -5,7 +5,13 @@ import { saveDailyMarks } from "./performance-marks";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { resolve } from "node:path";
-import { catalog, type Candle, type Quote } from "../../shared/types";
+import {
+  catalog,
+  dailySources,
+  type DailySource,
+  type Candle,
+  type Quote,
+} from "../../shared/types";
 import { closedSessionBars } from "../../shared/akshare";
 const run = promisify(execFile);
 const cache = new Map<string, Quote>();
@@ -14,7 +20,7 @@ const dailyRequests = new Map<
   {
     through: string;
     retry: number;
-    job: Promise<{ raw: Candle[]; adjusted: Candle[] }>;
+    job: Promise<{ raw: Candle[]; adjusted: Candle[]; source?: DailySource }>;
   }
 >();
 function loadDaily(
@@ -23,16 +29,30 @@ function loadDaily(
   asOf: string,
   firstDay: string,
   expected?: string,
+  retryIncomplete = false,
 ) {
-  const key = [through, asOf, firstDay].join("/");
+  const key = [through, asOf, firstDay, expected].join("/");
   const old = dailyRequests.get(code);
-  if (old?.through === key && Date.now() < old.retry) return old.job;
+  if (
+    old?.through === key &&
+    Date.now() < old.retry &&
+    (!retryIncomplete || old.retry === Infinity)
+  )
+    return old.job;
   const entry = {
     through: key,
     retry: Date.now() + 300000,
     job: run(
       process.env.AKSHARE_PYTHON || resolve(".venv-akshare/bin/python"),
-      [resolve("scripts/akshare_bars.py"), code, "--daily", through, firstDay],
+      [
+        resolve("scripts/akshare_bars.py"),
+        code,
+        "--daily",
+        through,
+        firstDay,
+        expected || through,
+        asOf,
+      ],
       { timeout: 35000, killSignal: "SIGKILL", maxBuffer: 8 * 1024 * 1024 },
     )
       .then(({ stdout }) => {
@@ -43,18 +63,29 @@ function loadDaily(
                 (b) => b.t.endsWith("15:00:00") && b.t.slice(0, 10) <= through,
               )
             : [];
-        const result = { raw: clean(raw.raw), adjusted: clean(raw.adjusted) };
+        const result = {
+          raw: clean(raw.raw),
+          adjusted: clean(raw.adjusted),
+          source: dailySources.find((s) => s === raw.source) ?? "腾讯日线",
+        };
         if (
           expected &&
           result.raw.some(
             (b) => b.t.startsWith(expected) && b.amount != null,
           ) &&
-          result.adjusted.at(-1)?.t.startsWith(expected)
+          result.adjusted.length >= 21 &&
+          result.adjusted.at(-1)?.t.startsWith(expected) &&
+          (through !== asOf ||
+            Math.abs(result.adjusted.at(-1)!.c - result.raw.at(-1)!.c) < 0.005)
         )
           entry.retry = Infinity;
         return result;
       })
-      .catch(() => ({ raw: [] as Candle[], adjusted: [] as Candle[] })),
+      .catch(() => ({
+        raw: [] as Candle[],
+        adjusted: [] as Candle[],
+        source: undefined,
+      })),
   };
   if (dailyRequests.size >= 180 && !old)
     dailyRequests.delete(dailyRequests.keys().next().value!);
@@ -64,6 +95,7 @@ function loadDaily(
 export async function akshareQuotes(
   codes: string[],
   withSpot = false,
+  retryIncomplete = false,
 ): Promise<Quote[]> {
   const found: Quote[] = [],
     failed: string[] = [];
@@ -81,7 +113,7 @@ export async function akshareQuotes(
       const raw = JSON.parse(stdout) as {
         bars: Candle[];
         provider: string;
-        spot?: { t: string; price: number };
+        spot?: { t: string; price: number; provider?: string };
       };
       const history = closedSessionBars(raw.bars);
       const last = history.at(-1);
@@ -104,6 +136,7 @@ export async function akshareQuotes(
         quoteDay,
         firstDay,
         expected,
+        retryIncomplete,
       );
       const saved = saveDailyMarks(
         code,
@@ -111,6 +144,7 @@ export async function akshareQuotes(
         official.raw,
         official.adjusted,
         quoteDay,
+        official.source,
       );
       const daily = Object.entries(saved)
         .filter(([day, m]) => day <= through && m.daily)
@@ -143,6 +177,8 @@ export async function akshareQuotes(
         !!spotAt &&
         Number.isFinite(Date.parse(spotAt)) &&
         spotAt >= at &&
+        Date.parse(spotAt) <= Date.now() &&
+        Date.now() - Date.parse(spotAt) <= 90000 &&
         raw.spot!.t.slice(0, 10) === quoteDay;
       const q: Quote = {
         code,
@@ -151,6 +187,7 @@ export async function akshareQuotes(
         price: last.c,
         livePrice: useSpot ? raw.spot!.price : last.c,
         liveAt: useSpot ? spotAt : at,
+        spotSource: useSpot ? raw.spot?.provider : undefined,
         prev: null,
         bars,
         indicatorDay: aligned ? quoteDay : null,

@@ -6,6 +6,11 @@ import { fmt, stamp, useDesk } from "../composables/useDesk";
 const emit = defineEmits<{ stock: [code: string] }>();
 type Stock = { code: string; name: string };
 const { state, send, busy, notice } = useDesk();
+const held = computed(
+  () => new Set(state.value!.account.positions.map((p) => p.code)),
+);
+const settings = computed(() => state.value!.book.settings);
+const monitor = computed(() => state.value!.monitor);
 const selected = ref<string>(),
   results = ref<Stock[]>([]),
   loading = ref(false);
@@ -55,6 +60,16 @@ async function add(code: string) {
         <h2>观察名单</h2>
         <span>{{ state!.book.pool.length }} 只</span>
       </div>
+      <ElButton
+        v-if="settings.feed === 'akshare'"
+        type="primary"
+        plain
+        :loading="monitor.refreshingPool"
+        title="扫描沪深主板，更新 AI 名单，保留手动股和持仓股"
+        :disabled="busy || monitor.planning"
+        @click="send('pool-refresh')"
+        >{{ monitor.refreshingPool ? "刷新中…" : "AI 刷新股票池" }}</ElButton
+      >
       <ElSelect
         v-model="selected"
         filterable
@@ -87,6 +102,23 @@ async function add(code: string) {
         </ElOption>
       </ElSelect>
     </header>
+    <div v-if="settings.feed === 'akshare'" class="refresh-info">
+      <span
+        >{{
+          !settings.autoPool
+            ? "自动选股已关闭"
+            : !monitor.running
+              ? "盯盘已暂停，自动刷新暂停"
+              : "每个交易日 " +
+                state!.notifications.settings.morningTime +
+                " 自动刷新一次"
+        }}
+        · 手动股和持仓股保留，不占 {{ settings.poolCap }} 个名额</span
+      >
+      <span role="status">{{
+        monitor.refreshingPool ? monitor.planMessage : monitor.poolRefreshStatus
+      }}</span>
+    </div>
     <p v-if="!state!.book.pool.length" class="empty">
       观察名单为空，输入股票名称或代码即可添加。
     </p>
@@ -114,6 +146,13 @@ async function add(code: string) {
               :type="p.source === '个人' ? 'info' : 'primary'"
               >{{ p.source === "个人" ? "手动加入" : p.source }}</ElTag
             >
+            <ElTag
+              v-if="held.has(p.code)"
+              size="small"
+              type="success"
+              effect="plain"
+              >持仓</ElTag
+            >
           </div>
           <div class="pool-price">
             <span class="mobile-label">入池价 </span
@@ -140,6 +179,20 @@ async function add(code: string) {
   </section>
 </template>
 <style scoped>
+.refresh-info {
+  display: flex;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  margin: 0 0 16px;
+  font-size: 13px;
+  color: var(--muted);
+}
+.pool-source {
+  display: flex;
+  gap: 4px;
+  flex-wrap: wrap;
+}
 .pool-toolbar {
   gap: 14px;
   flex-wrap: wrap;

@@ -32,6 +32,7 @@ const signals = [
   { key: "intraday", label: "盘中开机或唤醒时发简报" },
   { key: "buy", label: "买入提醒" },
   { key: "sell", label: "卖出提醒" },
+  { key: "poolRetry", label: "股票池补刷完成通知" },
   { key: "health", label: "行情连续中断提醒" },
 ] as const;
 async function save() {

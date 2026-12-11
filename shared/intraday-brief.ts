@@ -80,7 +80,7 @@ export function formatIntradayBrief(view: Desk, now = Date.now()) {
     (q) => q.warnings.length || Date.parse(q.at) + ttl <= now,
   );
   const incomplete =
-    (!live && (!plan || !plan.marketTrend)) ||
+    (!live && (!plan || !plan.marketTrend || plan.reviewWarning)) ||
     ((book.pool.length > 0 || codes.size > 0) && missing);
   const headline = lines.length
     ? "当前已触发"
@@ -97,6 +97,7 @@ export function formatIntradayBrief(view: Desk, now = Date.now()) {
       ...waiting,
       ...limits,
       plan?.marketWarning,
+      plan?.reviewWarning,
       ...(lines.length || waiting.length
         ? [`本次快照过期时间 ${clock(expires)}，下单前核对券商现价。`]
         : []),

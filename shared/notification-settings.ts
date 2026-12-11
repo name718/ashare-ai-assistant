@@ -5,6 +5,7 @@ export const notificationDefaults = {
   buy: true,
   sell: true,
   health: true,
+  poolRetry: true,
   close: true,
   closeTime: "15:15",
   week: true,

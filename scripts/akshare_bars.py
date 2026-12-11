@@ -6,39 +6,13 @@ import math
 import re
 import sys
 
-import akshare as ak
-
-
-def fetch_spot_1m(code):
-    symbol = ("sh" if code.startswith("6") else "sz") + code
-    try:
-        frame = ak.stock_zh_a_hist_min_sina(symbol=symbol, period="1", adjust="")
-        if frame is None or frame.empty:
-            return None
-        row = frame.dropna(subset=["close"]).iloc[-1]
-        price = float(row["close"])
-        t = str(row["day"])
-        if math.isfinite(price) and price > 0 and len(t) >= 16:
-            return {"t": t, "price": price}
-    except Exception:
-        return None
-    return None
+from quote_sources import daily_pair, five_minutes, spot as fetch_spot_1m
 
 
 def fetch(code, with_spot=False):
     if not re.fullmatch(r"(60[0135]|00[0-3])\d{3}", code):
         raise ValueError("invalid mainland symbol")
-    symbol = ("sh" if code.startswith("6") else "sz") + code
-    try:
-        frame = ak.stock_zh_a_hist_min_sina(symbol=symbol, period="5", adjust="")
-        if frame is None or frame.empty:
-            raise ValueError("empty Sina response")
-        provider = "新浪财经"
-    except Exception:
-        frame = ak.stock_zh_a_hist_min_em(symbol=code, period="5", adjust="")
-        frame = frame.rename(columns={"时间": "day", "开盘": "open", "最高": "high",
-                                      "最低": "low", "收盘": "close", "成交量": "volume", "成交额": "amount"})
-        provider = "东方财富"
+    frame, provider = five_minutes(code)
     columns = {"day": "t", "open": "o", "high": "h", "low": "l",
                "close": "c", "volume": "v"}
     if "amount" in frame.columns:
@@ -63,36 +37,12 @@ def fetch(code, with_spot=False):
     return out
 
 
-def fetch_daily(code, through, first_day=None):
+def fetch_daily(code, through, first_day=None, expected=None, as_of=None):
     if not re.fullmatch(r"(60[0135]|00[0-3])\d{3}", code):
         raise ValueError("invalid mainland symbol")
     end = date.fromisoformat(through)
     start = (min(end, date.fromisoformat(first_day)) if first_day else end) - timedelta(days=180)
-    raw = daily_rows(code, start, end, "")
-    try:
-        adjusted = daily_rows(code, start, end, "qfq")
-    except Exception:
-        adjusted = []
-    return {"raw": raw, "adjusted": adjusted}
-
-
-def daily_rows(code, start, end, adjust):
-    frame = ak.stock_zh_a_hist_tx(
-        symbol=("sh" if code.startswith("6") else "sz") + code,
-        start_date=start.strftime("%Y%m%d"), end_date=end.strftime("%Y%m%d"), adjust=adjust,
-    )
-    records = []
-    for row in frame.itertuples(index=False):
-        day = str(row.date)[:10]
-        values = [float(x) for x in (row.open, row.high, row.low, row.close, row.volume)]
-        if day > end.isoformat() or not all(math.isfinite(x) and x > 0 for x in values):
-            continue
-        bar = dict(zip(("o", "h", "l", "c", "v"), values))
-        bar["t"] = day + " 15:00:00"
-        if math.isfinite(row.amount) and row.amount > 0:
-            bar["amount"] = float(row.amount)
-        records.append(bar)
-    return records
+    return daily_pair(code, start, end, expected or through, not as_of or as_of == through)
 
 
 if __name__ == "__main__":

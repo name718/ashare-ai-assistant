@@ -130,6 +130,8 @@ export async function tradingHeartbeat() {
     }
     if (kinds.includes("morning") && !monitor.running) enableMonitoring();
     if (!monitor.running) return;
+    monitor.requestDailyPool();
+    monitor.requestPendingPool(now);
     if (clock.session) {
       // A late login during lunch can also miss the entire pre-market window.
       if (
@@ -174,6 +176,7 @@ export async function tradingHeartbeat() {
     // Allow reports and a queued connectivity warning to drain outside auction hours.
     if (clock.minute >= 540 && clock.minute < 960)
       await deliverSignals(!!clock.session);
+    else if (clock.minute >= 960) await deliverSignals(false, true);
   } finally {
     heartbeat = false;
   }

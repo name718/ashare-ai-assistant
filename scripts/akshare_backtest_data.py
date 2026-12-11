@@ -10,7 +10,7 @@ import re
 import sys
 import time
 
-import akshare as ak
+from history_source import history
 
 
 def load_cache(path: Path, ttl_seconds: int = 86400):
@@ -32,7 +32,7 @@ def fetch_index(start: str, end: str, cache_dir: Path):
     hit = load_cache(cache_file)
     if hit is not None:
         return hit
-    frame = ak.index_zh_daily_tx(symbol="sh000300", start_date=start, end_date=end)
+    frame, = history("sh000300", start, end, index=True)
     frame = frame.sort_values("date").drop_duplicates("date")
     rows = []
     for row in frame.itertuples(index=False):
@@ -50,9 +50,7 @@ def fetch_stock(code: str, start: str, end: str, cache_dir: Path):
         return code, hit
     symbol = ("sh" if code.startswith("6") else "sz") + code
     try:
-        frame = ak.stock_zh_a_hist_tx(
-            symbol=symbol, start_date=start, end_date=end, adjust="qfq"
-        )
+        frame, = history(symbol, start, end)
         rows = []
         for row in frame.itertuples(index=False):
             day = str(row.date)[:10]

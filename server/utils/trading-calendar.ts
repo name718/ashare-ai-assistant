@@ -49,3 +49,24 @@ export async function exchangeOpen(at = Date.now()) {
   if (entry.pending) await entry.pending;
   return entry.calendar?.days[day] ?? null;
 }
+
+export async function priorTradingDay(day: string) {
+  const noon = Date.parse(day + "T12:00:00+08:00");
+  for (let n = 1; n <= 20; n++) {
+    const time = noon - n * 86400000,
+      open = await exchangeOpen(time);
+    if (open == null) return null;
+    if (open) return tradingClock(time).day;
+  }
+  return null;
+}
+
+export async function latestClosedDay(now = Date.now()) {
+  const { day, minute } = tradingClock(now);
+  if (minute >= 900) {
+    const open = await exchangeOpen(now);
+    if (open == null) return null;
+    if (open) return day;
+  }
+  return priorTradingDay(day);
+}

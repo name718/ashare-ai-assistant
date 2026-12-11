@@ -10,21 +10,11 @@ import { closedTradeStats, netHistory } from "#desk/account-review";
 import { performance, type History } from "#desk/performance";
 import { sellReferences } from "#desk/stock-detail";
 import { catalog, shDay, type Quote } from "#desk/types";
-import { exchangeOpen } from "./trading-calendar";
+import { priorTradingDay } from "./trading-calendar";
 import type { ReportKind } from "#desk/trading-schedule";
 
 const val = (n: number | null | undefined) =>
   n != null && Number.isFinite(n) ? n.toFixed(2) : "待核对";
-async function priorTradingDay(day: string) {
-  const noon = Date.parse(day + "T12:00:00+08:00");
-  for (let n = 1; n <= 20; n++) {
-    const time = noon - n * 86400000,
-      open = await exchangeOpen(time);
-    if (open == null) return null;
-    if (open) return shDay(time);
-  }
-  return null;
-}
 export async function scheduledReport(
   kind: ReportKind,
   day: string,
@@ -106,7 +96,12 @@ export async function scheduledReport(
             (p) =>
               `${p.name} ${p.code} · 参考 ${val(p.low)}–${val(p.high)} 元 · 按可用现金 ${p.actualQty} 股`,
           )
-        : [valid ? "本轮没有买入候选" : "选股资料尚未核实，暂只观察"]),
+        : [
+            valid && !plan?.reviewWarning
+              ? "本轮没有买入候选"
+              : "选股资料尚未核实，暂只观察",
+          ]),
+      ...(valid && plan?.reviewWarning ? [plan.reviewWarning] : []),
       ...positions.map(
         (p) => `${p.name} · 今日保护线 ${val(p.line)} · 可卖 ${p.available} 股`,
       ),
@@ -120,7 +115,8 @@ export async function scheduledReport(
     ac.positions.every(
       (p) =>
         isClosed(p.code) &&
-        history[p.code]?.[day]?.dailySource === "腾讯日线" &&
+        !!history[p.code]?.[day]?.dailySource &&
+        history[p.code]?.[day]?.dailySource !== "分钟汇总" &&
         history[p.code]?.[day]?.daily?.t.startsWith(day),
     );
   if (!complete && !allowPartial) throw Error("等待收盘数据");

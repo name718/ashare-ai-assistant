@@ -2,7 +2,14 @@ import { observePaper, paperCodes } from "#paper-tracking";
 import { exchangeOpen } from "./trading-calendar";
 import { tradingClock } from "#desk/trading-schedule";
 import { actionCue, marketOpen } from "../../shared/action-cue";
-import { enqueueTradeAlert } from "./dichat";
+import {
+  claimPoolRetry,
+  deferPool,
+  PendingQuotes,
+  type PoolRun,
+} from "./pool-recovery";
+import { poolDue } from "./pool-refresh";
+import { enqueueTradeAlert, notificationPreferences } from "./dichat";
 import { sellReferences } from "../../shared/stock-detail";
 import { marks } from "./performance-marks";
 import { recordPriceAlerts } from "./stock-detail";
@@ -10,7 +17,16 @@ import { currentPlan, generatePlan, planKey, reusablePlan } from "./daily-plan";
 import { akshareQuotes } from "./akshare";
 import { screen } from "./screen";
 import { randomUUID } from "node:crypto";
-import { book, update, audit, expire, get, put, settledDay } from "./storage";
+import {
+  book,
+  update,
+  audit,
+  expire,
+  get,
+  put,
+  settledDay,
+  db,
+} from "./storage";
 import { consult, type Choice } from "./agent";
 import { market, fresh, continuous } from "./market";
 import { capitalSplit, ledgerView, buyCapacity } from "../../shared/ledger";
@@ -104,16 +120,50 @@ export class Monitor {
   private abort?: AbortController;
   private seen = new Map<string, string>();
   planning = false;
+  private refreshingPool = false;
   planMessage = "";
   private retryPlanAt = 0;
   private planJob?: Promise<void>;
-  requestPlan(force = false) {
+  // 只在交易日历已确认开市后调用。与简报开关解耦，进程重启也不重复执行。
+  requestDailyPool() {
+    if (!this.running || this.planning) return;
+    const s = book().settings;
+    if (s.feed !== "akshare" || !s.autoPool) return;
+    const now = Date.now();
+    if (
+      !poolDue(
+        now,
+        notificationPreferences().morningTime,
+        get("poolRefreshDay"),
+      )
+    )
+      return;
+    const claim = db
+      .prepare(
+        "INSERT INTO kv(k,v) VALUES('poolRefreshDay',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v WHERE kv.v<>excluded.v",
+      )
+      .run(shDay(now));
+    if (claim.changes) return this.requestPlan(true, "自动");
+  }
+  requestPendingPool(now: number) {
+    if (!this.running || this.planning) return;
+    const s = book().settings;
+    if (s.feed === "akshare" && claimPoolRetry(now, s.autoPool))
+      return this.requestPlan(true, "补刷");
+  }
+  requestPlan(force = false, refresh?: PoolRun) {
     const b = book();
     if (b.settings.feed !== "akshare") return;
     if (this.planning) return this.planJob;
     if (!force && (Date.now() < this.retryPlanAt || reusablePlan(b))) return;
     const epoch = this.epoch;
+    if (refresh && refresh !== "补刷")
+      put(
+        "poolRefreshStatus",
+        shDay() + " " + refresh + "刷新未完成，原名单已保留，可手动重试",
+      );
     this.planning = true;
+    this.refreshingPool = !!refresh;
     this.planMessage = "正在准备预案";
     return (this.planJob = generatePlan(
       () => epoch === this.epoch,
@@ -121,13 +171,25 @@ export class Monitor {
         if (epoch === this.epoch) this.planMessage = msg;
       },
       force,
+      refresh,
     )
       .then(() => {
-        if (epoch === this.epoch) this.planMessage = "预案已更新";
+        if (epoch !== this.epoch) return;
+        this.planMessage = "预案已更新";
+        if (refresh) {
+          // 盘前/盘后也要为换入的新股更新一次图表行情。
+          this.replayed = false;
+          this.next = 0;
+        }
       })
       .catch((err) => {
         if (epoch === this.epoch) {
           this.retryPlanAt = Date.now() + 300000;
+          if (refresh && err instanceof PendingQuotes) {
+            deferPool(refresh, err.message);
+            this.planMessage = get("poolRefreshStatus") || err.message;
+            return;
+          }
           this.planMessage =
             err instanceof Error && !err.message.includes("Command failed")
               ? err.message
@@ -136,6 +198,7 @@ export class Monitor {
       })
       .finally(() => {
         this.planning = false;
+        this.refreshingPool = false;
       }));
   }
   reset(stop = false) {
@@ -191,7 +254,10 @@ export class Monitor {
       }
       if (!clock.session) this.replayed = true;
     }
-    if (s.feed === "akshare" && clock.session) this.requestPlan();
+    if (s.feed === "akshare" && clock.session) {
+      this.requestDailyPool();
+      this.requestPlan();
+    }
     const screenKey = shDay();
     if (
       s.feed !== "akshare" &&
@@ -656,7 +722,15 @@ export class Monitor {
     account: ReturnType<typeof ledgerView>,
     received = this.quotes,
   ) {
-    const quotes = received.map((q) => {
+    const watch = new Set([
+      ...b.pool.map((p) => p.code),
+      ...account.positions.map((p) => p.code),
+    ]);
+    const visible =
+      b.settings.feed === "akshare"
+        ? received.filter((q) => watch.has(q.code))
+        : received;
+    const quotes = visible.map((q) => {
       const held = account.positions.find((p) => p.code === q.code);
       if (b.settings.feed !== "akshare" || !held) return q;
       const exits = sellReferences(b.ledger, q, marks(q.code), held.available);
@@ -675,9 +749,11 @@ export class Monitor {
       };
     });
     return {
+      poolRefreshStatus: get("poolRefreshStatus"),
       scanMessage: this.scanMessage,
       plan: currentPlan()?.key === planKey(b) ? currentPlan() : null,
       planning: this.planning,
+      refreshingPool: this.refreshingPool,
       planMessage: this.planMessage,
       running: this.running,
       analyzing: this.analyzing,

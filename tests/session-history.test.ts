@@ -40,3 +40,22 @@ test("远端买入区与持仓线显示标签，近端线参与轴范围，横�
   assert.ok(a.offBand);
   assert.equal(chartLevels([], levels).min, undefined);
 });
+test("备用日线优于分钟汇总，切源后不拼接不同复权序列", () => {
+  const day = "2026-12-11",
+    daily = [bar("2026-12-10 15:00:00"), bar(day + " 15:00:00")];
+  const old = mergeSessions({}, [], daily, daily, day);
+  const current = mergeSessions(
+    old,
+    [],
+    daily,
+    daily.slice(1),
+    day,
+    "新浪日线",
+  );
+  assert.equal(current["2026-12-10"]?.adjusted, undefined);
+  assert.equal(current[day]?.dailySource, "新浪日线");
+  assert.equal(
+    mergeSessions(current, [bar(day + " 15:00:00", 7)], [])[day]?.price,
+    5,
+  );
+});

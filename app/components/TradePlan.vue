@@ -105,10 +105,13 @@ const tagTone = (label: string, hasBuy: boolean) =>
       <ElButton
         type="primary"
         size="small"
-        :loading="mon.planning"
+        :loading="mon.planning && !mon.refreshingPool"
+        title="只分析股票池和持仓，不更换股票"
         :disabled="busy || mon.planning"
         @click="send('plan')"
-        >{{ mon.planning ? "分析中…" : "重新选股" }}</ElButton
+        >{{
+          mon.planning && !mon.refreshingPool ? "分析中…" : "重新分析"
+        }}</ElButton
       >
     </header>
     <p
@@ -119,6 +122,9 @@ const tagTone = (label: string, hasBuy: boolean) =>
       role="status"
     >
       {{ mon.planMessage }}
+    </p>
+    <p v-if="!mon.planning && plan?.reviewWarning" class="note" role="status">
+      {{ plan.reviewWarning }} 可点「重新分析」重试。
     </p>
     <div v-if="plan" class="market-pill" :class="marketTone" role="status">
       <div class="market-pill-left">
@@ -133,8 +139,10 @@ const tagTone = (label: string, hasBuy: boolean) =>
       </div>
       <small v-if="plan.marketTrend"
         >沪深 300 · {{ plan.marketTrend.day }} 收盘<template
-          v-if="plan.breadth"
+          v-if="plan.marketTrend.source"
         >
+          · {{ plan.marketTrend.source }}</template
+        ><template v-if="plan.breadth">
           · 主板上涨 {{ (plan.breadth.ratio * 100).toFixed(0) }}%</template
         ></small
       >
@@ -205,10 +213,14 @@ const tagTone = (label: string, hasBuy: boolean) =>
       <div v-else class="allocation-state">
         <b>{{
           mon.planning
-            ? "正在筛选候选股…"
-            : plan
-              ? "本轮暂无达标买点，先观察"
-              : "点击右上角「重新选股」生成今日预案"
+            ? mon.refreshingPool
+              ? "正在刷新股票池…"
+              : "正在分析股票池和持仓…"
+            : plan?.reviewWarning
+              ? "复核不完整，暂未确认买点"
+              : plan
+                ? "本轮暂无达标买点，先观察"
+                : "点「重新分析」查看股票池和持仓"
         }}</b>
       </div>
 
@@ -279,7 +291,7 @@ const tagTone = (label: string, hasBuy: boolean) =>
         link
         type="primary"
         @click="emit('go', '股票池')"
-        >去股票池添加</ElButton
+        >去股票池添加或刷新</ElButton
       >
     </p>
     <div v-else class="item-list">
@@ -391,7 +403,7 @@ const tagTone = (label: string, hasBuy: boolean) =>
     </div>
 
     <ElCollapse v-if="plan"
-      ><ElCollapseItem title="查看本轮筛选依据">
+      ><ElCollapseItem title="查看本轮分析依据">
         <p>
           {{ plan.analyst }} · {{ stamp(plan.generated) }}
           <span v-if="plan.scanned">

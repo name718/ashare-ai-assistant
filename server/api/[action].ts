@@ -77,6 +77,7 @@ const notifications = z.object({
       buy: z.boolean(),
       sell: z.boolean(),
       health: z.boolean(),
+      poolRetry: z.boolean().default(true),
       close: z.boolean(),
       closeTime: z
         .string()
@@ -226,8 +227,11 @@ export default defineEventHandler(async (event) => {
       enableMonitoring();
       return { ok: true };
     }
-    if (action === "plan") {
-      monitor.requestPlan(true);
+    if (action === "plan" || action === "pool-refresh") {
+      if (monitor.planning) throw Error("正在分析，请等待本轮完成");
+      // 自动选股开关只控制定时换股。交易台的分析请求始终只复核池内股和持仓。
+      if (action === "pool-refresh") monitor.requestPlan(true, "手动");
+      else monitor.requestPlan(true);
       return { ok: true };
     }
     if (action === "pause") {

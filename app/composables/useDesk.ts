@@ -12,8 +12,10 @@ export type View = {
   monitor: {
     plan: DailyPlan | null;
     planning: boolean;
+    refreshingPool: boolean;
     planMessage: string;
     scanMessage: string;
+    poolRefreshStatus?: string;
     running: boolean;
     analyzing: boolean;
     message: string;

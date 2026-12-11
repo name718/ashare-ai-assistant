@@ -1,8 +1,36 @@
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
+import { promisify } from "node:util";
 import { mkdtemp, readFile, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
+// launchd 不读取用户的 shell 配置。仅为 Codex 子进程补上已启用的本机代理。
+export function macLoopbackProxy(settings: string) {
+  if (!/^\s*HTTPSEnable\s*:\s*1\s*$/m.test(settings)) return;
+  const host = settings.match(
+    /^\s*HTTPSProxy\s*:\s*(127\.0\.0\.1|localhost|::1)\s*$/m,
+  )?.[1];
+  const port = Number(
+    settings.match(/^\s*HTTPSPort\s*:\s*(\d{1,5})\s*$/m)?.[1],
+  );
+  if (!host || !port || port > 65535) return;
+  return "http://" + (host === "::1" ? "[::1]" : host) + ":" + port;
+}
+
+async function codexProxy() {
+  const { HTTPS_PROXY, HTTP_PROXY, ALL_PROXY, NO_PROXY } = process.env;
+  if (process.platform !== "darwin" || HTTPS_PROXY || HTTP_PROXY || ALL_PROXY)
+    return { HTTPS_PROXY, HTTP_PROXY, ALL_PROXY, NO_PROXY };
+  const result = await promisify(execFile)("/usr/sbin/scutil", ["--proxy"], {
+    timeout: 1500,
+  }).catch(() => null);
+  const proxy = macLoopbackProxy(result?.stdout ?? "");
+  return {
+    HTTPS_PROXY: proxy,
+    HTTP_PROXY: proxy,
+    NO_PROXY: NO_PROXY ?? "localhost,127.0.0.1,::1",
+  };
+}
 const choice = z
   .object({
     code: z.string().regex(/^\d{6}$/),
@@ -85,6 +113,7 @@ export async function runAgent<T>(
   format: z.ZodType<T>,
   signal?: AbortSignal,
   probe = false,
+  quickReview = false,
 ): Promise<T> {
   const dir = await mkdtemp(join(tmpdir(), "ashare-analysis-"));
   try {
@@ -99,13 +128,17 @@ export async function runAgent<T>(
     )
       throw Error("未知的分析器驱动");
     await writeFile(schema, JSON.stringify(jsonSchema));
+    const proxy = await codexProxy();
+    signal?.throwIfAborted();
     await new Promise<void>((resolve, reject) => {
       const child = spawn(
         "codex",
         [
           "exec",
           "--ephemeral",
-          ...(probe ? ["-c", 'model_reasoning_effort="low"'] : []),
+          ...(probe || quickReview
+            ? ["-c", 'model_reasoning_effort="low"']
+            : []),
           "--skip-git-repo-check",
           "--ignore-user-config",
           "--disable",
@@ -137,10 +170,7 @@ export async function runAgent<T>(
             CODEX_HOME: process.env.CODEX_HOME,
             TMPDIR: process.env.TMPDIR,
             LANG: "en_US.UTF-8",
-            HTTPS_PROXY: process.env.HTTPS_PROXY,
-            HTTP_PROXY: process.env.HTTP_PROXY,
-            ALL_PROXY: process.env.ALL_PROXY,
-            NO_PROXY: process.env.NO_PROXY,
+            ...proxy,
           },
         },
       );
@@ -204,7 +234,7 @@ export async function consult(
       : "add只用于候选入池，buy和sell只在对应程序信号存在时选择，可返回hold或空数组。") +
     "reason解释观测与不确定性，condition写可验证的后续观察条件。新闻标题不能代替已核实的公告正文。不得承诺收益。\n" +
     JSON.stringify(snapshot);
-  return (await runAgent(prompt, format, signal, probe)).choices;
+  return (await runAgent(prompt, format, signal, probe, plan)).choices;
 }
 
 let pendingProbe: Promise<{ ok: true }> | undefined;

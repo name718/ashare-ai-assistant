@@ -4,6 +4,7 @@ import type { Candle } from "./types.ts";
 import type { Mark } from "./performance.ts";
 
 export type MarketTrend = {
+  source?: string;
   day: string;
   close: number;
   ma: number;

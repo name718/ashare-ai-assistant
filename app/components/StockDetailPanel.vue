@@ -220,6 +220,7 @@ const todaySession = computed(
                 ? "实时参考价"
                 : "最近参考价"
             }}
+            <template v-if="data.spotSource">· {{ data.spotSource }}</template>
             · {{ stamp(data.liveAt || data.at) }}</small
           >
           <strong class="hero-price"

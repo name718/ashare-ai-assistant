@@ -61,6 +61,7 @@ function allowed(id: string, text: string, prefs: NotificationSettings) {
     kind === "report" &&
     (report === "morning" ||
       report === "intraday" ||
+      report === "poolRetry" ||
       report === "close" ||
       report === "week")
   )
@@ -159,7 +160,7 @@ export function notificationState() {
   return { configured: !!webhook(), last: last?.status || "暂无信号" };
 }
 let busy = false;
-export async function deliverSignals(includeTrades = true) {
+export async function deliverSignals(includeTrades = true, poolOnly = false) {
   const url = webhook();
   if (busy || !url) return;
   busy = true;
@@ -173,9 +174,9 @@ export async function deliverSignals(includeTrades = true) {
     ).run(now);
     const row = db
       .prepare(
-        "SELECT id,text,attempts,expires,paperSnapshot FROM dichat_outbox WHERE status='待发送' AND next<=? AND (?=1 OR id LIKE 'report/%' OR id LIKE 'health/%') ORDER BY rowid LIMIT 1",
+        "SELECT id,text,attempts,expires,paperSnapshot FROM dichat_outbox WHERE status='待发送' AND next<=? AND (?=0 OR id LIKE 'report/%/poolRetry/%') AND (?=1 OR id LIKE 'report/%' OR id LIKE 'health/%') ORDER BY rowid LIMIT 1",
       )
-      .get(now, includeTrades ? 1 : 0);
+      .get(now, poolOnly ? 1 : 0, includeTrades ? 1 : 0);
     if (!row) return;
     // Claim before network I/O. A restart or lost acknowledgement must not resend.
     const claim = db

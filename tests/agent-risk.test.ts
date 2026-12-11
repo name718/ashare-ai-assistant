@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { once } from "node:events";
 import test from "node:test";
-import { consult } from "../server/utils/agent.ts";
+import { consult, macLoopbackProxy } from "../server/utils/agent.ts";
 import { reviewInputs } from "../server/utils/intelligence.ts";
 import { buyCapacity } from "../shared/ledger.ts";
 import { defaults } from "../shared/types.ts";
@@ -123,4 +123,20 @@ test("兼容 HTTP 请求与 CLI 共用结构校验", async () => {
     }
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
+});
+
+test("后台仅采用 macOS 已开启且端口有效的回环代理", () => {
+  const settings =
+    "  HTTPSEnable : 1\n  HTTPSProxy : 127.0.0.1\n  HTTPSPort : 7890\n";
+  assert.equal(macLoopbackProxy(settings), "http://127.0.0.1:7890");
+  assert.equal(
+    macLoopbackProxy(settings.replace("Enable : 1", "Enable : 0")),
+    undefined,
+  );
+  assert.equal(
+    macLoopbackProxy(settings.replace("127.0.0.1", "127.0.0.1.example.org")),
+    undefined,
+  );
+  assert.equal(macLoopbackProxy(settings.replace("7890", "65536")), undefined);
+  assert.equal(macLoopbackProxy(""), undefined);
 });
