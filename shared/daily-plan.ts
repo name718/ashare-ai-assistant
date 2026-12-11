@@ -55,6 +55,7 @@ export type DailyPlan = {
   }[];
   marketWarning?: string;
   marketTrend?: import("./stock-risk").MarketTrend;
+  breadth?: { advancers: number; decliners: number; ratio: number };
 };
 export function completedSession(
   bars: Candle[],
@@ -132,6 +133,22 @@ export function planStatus(
   if (q.previousDay !== basis.day) return "参考已过期";
   const { low, high } = referenceBand(basis, side);
   if (last.v <= 0) return "等待有效成交";
+  if (side === "buy") {
+    const todayBars = q.bars.filter((b) => b.t.startsWith(shDay(now)));
+    const firstBar = todayBars[0];
+    if (firstBar?.o && firstBar.o > basis.close * 1.03) return "高开超3%不追";
+    const earlier = todayBars.slice(0, -1).filter((b) => b.v > 0);
+    if (
+      last.c >= low &&
+      last.c <= high &&
+      q.price >= low &&
+      q.price <= high &&
+      earlier.length >= 2
+    ) {
+      const avgVol = earlier.reduce((s, b) => s + b.v, 0) / earlier.length;
+      if (avgVol > 0 && last.v < avgVol * 0.8) return "等待放量确认";
+    }
+  }
   if (last.c >= low && last.c <= high && q.price >= low && q.price <= high)
     return side === "buy" ? "已触发买入观察" : "已触发减仓观察";
   if (side === "buy" ? last.c > high : last.c < low) return "已越过参考区间";

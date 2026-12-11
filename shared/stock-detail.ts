@@ -101,25 +101,43 @@ export function sellReferences(
       const base =
         rows.filter((s) => s.day < lot.day).at(-1) ??
         rows.find((s) => s.day >= lot.day);
-      if (!base?.atr) return null;
+      if (!base?.atr) return { line: null as number | null, multiple: 2 };
       const entryFactor =
         sessions.filter((s) => s.day <= lot.day).at(-1)?.factor ?? base.factor;
-      let line = protectionLine(Number(lot.price) * entryFactor, base.atr);
+      const entryCost = Number(lot.price) * entryFactor;
+      let line = protectionLine(entryCost, base.atr, 2);
+      let activeMultiple = 2;
       for (const s of rows) {
         if (s.day < lot.day || !s.atr) continue;
-        const trailing = protectionLine(s.close, s.atr);
-        if (trailing != null) line = Math.max(line ?? 0, trailing);
+        const ratio = entryCost > 0 ? s.close / entryCost : 0;
+        const mult = ratio >= 1.2 - 1e-9 ? 1.2 : ratio >= 1.1 - 1e-9 ? 1.5 : 2;
+        const trailing = protectionLine(s.close, s.atr, mult);
+        if (trailing != null && (line == null || trailing > line)) {
+          line = trailing;
+          activeMultiple = mult;
+        }
       }
-      return line;
+      return { line, multiple: activeMultiple };
     };
-    const target = protection(prior);
-    const nextLine = protection(sessions.filter((s) => s.atr != null));
+    const priorProt = protection(prior);
+    const nextProt = protection(sessions.filter((s) => s.atr != null));
+    const target = priorProt.line;
+    const nextLine = nextProt.line;
+    const atrMultiple = nextProt.multiple;
     const eligible = lot.initial || lot.day < today;
     const planned = orderQty(lot.qty);
     const tradable = eligible ? orderQty(Math.min(planned, balance)) : 0;
     balance -= tradable;
     const reached =
       fresh && target != null && q.price <= target && tradable > 0;
-    return { ...lot, target, nextLine, planned, tradable, reached };
+    return {
+      ...lot,
+      target,
+      nextLine,
+      atrMultiple,
+      planned,
+      tradable,
+      reached,
+    };
   });
 }

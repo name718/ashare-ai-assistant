@@ -6,7 +6,7 @@ import { z } from "zod";
 import { protectionLine, stockBuyGate } from "../../shared/stock-risk";
 import { researchSignals } from "../../shared/akshare";
 import { akshareQuotes } from "./akshare";
-import { loadIntel, reviewInputs } from "./intelligence";
+import { enrichSourceExcerpts, loadIntel, reviewInputs } from "./intelligence";
 import { consult, agentLabel, type Choice } from "./agent";
 import { audit, book, get, put, update, settledDay } from "./storage";
 import {
@@ -27,6 +27,13 @@ const snapshot = z.object({
   scanned: z.number().int().positive(),
   mainboard: z.number().int().nonnegative(),
   eligible: z.number().int().nonnegative(),
+  breadth: z
+    .object({
+      advancers: z.number().int().nonnegative(),
+      decliners: z.number().int().nonnegative(),
+      ratio: z.number().min(0).max(1),
+    })
+    .optional(),
   shortlist: z
     .array(
       z.object({
@@ -63,7 +70,7 @@ export function reusablePlan(b: Book) {
 export function planKey(b: Book, now = Date.now()) {
   const d = new Date(now + 28800000);
   return JSON.stringify([
-    "review-v4",
+    "review-v5",
     agentLabel(),
     process.env.ASHARE_AGENT_MODEL,
     shDay(now),
@@ -191,6 +198,7 @@ export async function generatePlan(
         q.ma,
         q.atr,
         q.dailyAmount,
+        q.mom20,
       ) || (protection == null ? "保护价不可用" : "");
     const budgetKnown =
       s.budgetMode === "auto" ||
@@ -243,6 +251,22 @@ export async function generatePlan(
   const inputs = new Map(
     evidence.map((e) => [e.code, reviewInputs(e.code, intel, holdings)]),
   );
+  if (s.analyst === "codex") {
+    const deepTargets = evidence
+      .filter(
+        (e) => !e.restriction && e.affordable && !inputs.get(e.code)?.block,
+      )
+      .slice(0, 6);
+    if (deepTargets.length) {
+      progress("正在读取候选股重点公告摘要");
+      await Promise.all(
+        deepTargets.map((e) =>
+          enrichSourceExcerpts(inputs.get(e.code)!.sources, 2),
+        ),
+      );
+      if (!current()) return;
+    }
+  }
   const portfolio = account.positions.map((p) => ({
     code: p.code,
     name:
@@ -522,6 +546,7 @@ export async function generatePlan(
     holdings: held,
     marketWarning,
     marketTrend,
+    breadth: market.breadth,
     poolReviews: codes.map((code) => {
       const e = evidence.find((v) => v.code === code),
         choice = choices.find((v) => v.code === code);

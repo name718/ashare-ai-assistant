@@ -9,7 +9,23 @@ import sys
 import akshare as ak
 
 
-def fetch(code):
+def fetch_spot_1m(code):
+    symbol = ("sh" if code.startswith("6") else "sz") + code
+    try:
+        frame = ak.stock_zh_a_hist_min_sina(symbol=symbol, period="1", adjust="")
+        if frame is None or frame.empty:
+            return None
+        row = frame.dropna(subset=["close"]).iloc[-1]
+        price = float(row["close"])
+        t = str(row["day"])
+        if math.isfinite(price) and price > 0 and len(t) >= 16:
+            return {"t": t, "price": price}
+    except Exception:
+        return None
+    return None
+
+
+def fetch(code, with_spot=False):
     if not re.fullmatch(r"(60[0135]|00[0-3])\d{3}", code):
         raise ValueError("invalid mainland symbol")
     symbol = ("sh" if code.startswith("6") else "sz") + code
@@ -39,7 +55,12 @@ def fetch(code):
                 row["amount"] = amount if math.isfinite(amount) and amount >= 0 else None
             except (TypeError, ValueError):
                 row["amount"] = None
-    return {"provider": provider, "bars": records}
+    out = {"provider": provider, "bars": records}
+    if with_spot:
+        spot = fetch_spot_1m(code)
+        if spot:
+            out["spot"] = spot
+    return out
 
 
 def fetch_daily(code, through, first_day=None):
@@ -76,5 +97,5 @@ def daily_rows(code, start, end, adjust):
 
 if __name__ == "__main__":
     with redirect_stdout(sys.stderr):
-        result = fetch_daily(sys.argv[1], sys.argv[3], *sys.argv[4:]) if len(sys.argv) >= 4 and sys.argv[2] == "--daily" else fetch(sys.argv[1])
+        result = fetch_daily(sys.argv[1], sys.argv[3], *sys.argv[4:]) if len(sys.argv) >= 4 and sys.argv[2] == "--daily" else fetch(sys.argv[1], "--spot" in sys.argv[2:])
     print(json.dumps(result, ensure_ascii=False, allow_nan=False))

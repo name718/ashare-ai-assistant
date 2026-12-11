@@ -1,4 +1,5 @@
 import { paperReport } from "#paper-tracking";
+import { generateAiReview, latestAiReview } from "../utils/ai-review";
 import { stockDetail, stockAlerts } from "../utils/stock-detail";
 import { accountPerformance } from "../utils/performance";
 import {
@@ -56,7 +57,7 @@ const settings = z.object({
   budget: amount,
   single: amount,
   perStock: amount,
-  interval: z.number().int().min(5).max(300),
+  interval: z.number().int().min(5).max(1800),
   poolCap: z.number().int().min(1).max(40),
   autoPool: z.boolean(),
   universe: z.array(code).max(40),
@@ -187,6 +188,8 @@ export default defineEventHandler(async (event) => {
   }
   if (action === "performance" && method === "GET")
     return accountPerformance(book());
+  if (action === "ai-review" && method === "GET")
+    return { review: latestAiReview() };
   if (action === "state" && method === "GET") {
     const b = book(),
       now = Date.now();
@@ -234,6 +237,11 @@ export default defineEventHandler(async (event) => {
     if (action === "agent-test") {
       await testConnection();
       return { ok: true };
+    }
+    if (action === "ai-review") {
+      const b = book();
+      const review = await generateAiReview(b, accountPerformance(b));
+      return { review };
     }
     if (action === "search") {
       const term = z.string().trim().min(1).max(30).parse(body.term);

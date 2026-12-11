@@ -3,7 +3,12 @@ import { wilderAtrSeries } from "#desk/indicators";
 import type { Candle } from "./types.ts";
 import type { Mark } from "./performance.ts";
 
-export type MarketTrend = { day: string; close: number; ma: number };
+export type MarketTrend = {
+  day: string;
+  close: number;
+  ma: number;
+  mom20?: number | null;
+};
 
 // 输入为已去重、排序并收线的 5 分钟数据。半天的残缺历史不能充当日线。
 export function dailyCandles(bars: Candle[]) {
@@ -41,20 +46,24 @@ export function stockBuyGate(
   ma: number | null,
   atr: number | null,
   amount?: number,
+  stockMom20?: number | null,
 ) {
   if (!market || market.day !== day) return "大盘数据待更新";
   if (market.close < market.ma) return "大盘偏弱";
   if (ma == null || !atr || atr <= 0) return "日线样本不足";
   if (close <= ma) return "个股未站上20日均线";
+  if (close > ma * 1.08) return "偏离20日均线超8%不追高";
   if (amount == null) return "成交额待核对";
   if (amount < 100_000_000) return "日成交额不足1亿元";
+  if (market.mom20 != null && stockMom20 != null && stockMom20 <= market.mom20)
+    return "20日表现弱于沪深300";
   return "";
 }
 
-export function protectionLine(price: number, atr: number) {
-  if (!(price > 0 && atr > 0)) return null;
+export function protectionLine(price: number, atr: number, multiple = 2) {
+  if (!(price > 0 && atr > 0 && multiple > 0)) return null;
   const level = new Decimal(price)
-    .minus(new Decimal(atr).times(2))
+    .minus(new Decimal(atr).times(multiple))
     .toDP(2, Decimal.ROUND_FLOOR);
   return level.gt(0) ? level.toNumber() : null;
 }

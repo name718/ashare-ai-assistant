@@ -240,11 +240,16 @@ export class Monitor {
     }
     this.polling = true;
     const research = s.feed === "akshare";
+    const researchSec = Math.min(1800, Math.max(60, s.interval));
     this.next =
-      Date.now() + (research ? (clock.session ? 60 : 15) : s.interval) * 1000;
+      Date.now() +
+      (research ? (clock.session ? researchSec : 15) : s.interval) * 1000;
     try {
+      const withSpot = research && !!clock.session && s.interval < 300;
       const fetchQuotes = (list: string[]) =>
-        research ? akshareQuotes(list) : market(list, s, get("token") || "");
+        research
+          ? akshareQuotes(list, withSpot)
+          : market(list, s, get("token") || "");
       const feed = s.feed;
       if (extra.length && feed !== "demo" && !this.pricingPaper) {
         this.pricingPaper = true;

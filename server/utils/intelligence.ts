@@ -2,12 +2,21 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { resolve } from "node:path";
 import { z } from "zod";
+import { disclosureExcerpt } from "#svc/disclosure";
 const run = promisify(execFile);
 const story = z.object({
   day: z.iso.date(),
   source: z.string(),
   title: z.string(),
   url: z.url({ protocol: /^https?$/ }),
+});
+const earningsRecord = z.object({
+  period: z.iso.date(),
+  revenue: z.number().nullable(),
+  revYoy: z.number().nullable(),
+  profit: z.number().nullable(),
+  profitYoy: z.number().nullable(),
+  deductedYoy: z.number().nullable(),
 });
 const record = z.object({
   code: z.string(),
@@ -17,6 +26,7 @@ const record = z.object({
   pb: z.number().nullable(),
   ann: z.array(story).nullable(),
   news: z.array(story).nullable(),
+  earnings: earningsRecord.nullable().optional(),
 });
 type Intel = z.infer<typeof record>;
 const cache = new Map<string, { time: number; data: Intel }>();
@@ -53,6 +63,37 @@ export async function loadIntel(codes: string[]) {
   }
   return result;
 }
+export function cninfoPdfUrl(link: string) {
+  try {
+    const url = new URL(link);
+    if (url.pathname.toLowerCase().endsWith(".pdf")) return link;
+    if (url.hostname === "www.cninfo.com.cn") {
+      const id = url.searchParams.get("announcementId") || "";
+      const day = (url.searchParams.get("announcementTime") || "").slice(0, 10);
+      if (/^\d{6,16}$/.test(id) && /^\d{4}-\d{2}-\d{2}$/.test(day))
+        return `https://static.cninfo.com.cn/finalpage/${day}/${id}.PDF`;
+    }
+  } catch {
+    /* ignore malformed URLs */
+  }
+  return "";
+}
+export async function enrichSourceExcerpts<
+  T extends { source: string; url: string; excerpt?: string },
+>(sources: T[], limit = 2) {
+  const targets = sources
+    .filter((s) => s.source.endsWith("公告"))
+    .slice(0, limit);
+  await Promise.all(
+    targets.map(async (item) => {
+      const pdf = cninfoPdfUrl(item.url);
+      if (!pdf) return;
+      const text = await disclosureExcerpt(pdf);
+      if (text) item.excerpt = text.slice(0, 600);
+    }),
+  );
+  return sources;
+}
 export function reviewInputs(
   code: string,
   data: Map<string, Intel>,
@@ -88,7 +129,11 @@ export function reviewInputs(
   );
   const sources = [...new Set([...(hard ? [hard] : []), ...priority, ...items])]
     .slice(0, 18)
-    .map((s, i) => ({ ...s, id: code + "-" + (i + 1) }));
+    .map((s, i) => ({
+      ...s,
+      id: code + "-" + (i + 1),
+      excerpt: undefined as string | undefined,
+    }));
   return {
     industry: industry || "未知",
     same: same.length,
@@ -97,6 +142,7 @@ export function reviewInputs(
     pe: info?.pe ?? null,
     pb: info?.pb ?? null,
     marketCap: info?.cap ?? null,
+    earnings: info?.earnings ?? null,
     newsAvailable: info?.news != null,
     annAvailable: info?.ann != null,
     sources,

@@ -66,18 +66,18 @@ async function save() {
       开机登录后自动恢复上次的盯盘状态。盘中按最新行情分析，午休开机等下午开盘。离线期间的过期信号不会补发。
     </p>
     <form @submit.prevent="save">
-      <div class="fields">
-        <label v-for="item in signals" :key="item.key"
-          >{{ item.label
-          }}<ElSwitch v-model="draft[item.key]" :aria-label="item.label"
+      <div class="toggle-grid">
+        <label v-for="item in signals" :key="item.key" class="toggle-tile"
+          ><span>{{ item.label }}</span
+          ><ElSwitch v-model="draft[item.key]" :aria-label="item.label"
         /></label>
       </div>
       <h3 class="section-heading">定时简报（北京时间）</h3>
-      <div class="fields">
-        <div v-for="item in schedules" :key="item.kind">
-          <label
-            >{{ item.label
-            }}<ElSwitch v-model="draft[item.kind]" :aria-label="item.label"
+      <div class="schedule-grid">
+        <div v-for="item in schedules" :key="item.kind" class="schedule-tile">
+          <label class="schedule-head"
+            ><span>{{ item.label }}</span
+            ><ElSwitch v-model="draft[item.kind]" :aria-label="item.label"
           /></label>
           <ElTimeSelect
             v-model="draft[item.time]"
@@ -91,7 +91,7 @@ async function save() {
           />
         </div>
       </div>
-      <div class="fields">
+      <div class="fields webhook-row">
         <label
           >滴聊机器人地址<ElInput
             v-model="webhook"
@@ -104,9 +104,50 @@ async function save() {
             "
         /></label>
       </div>
-      <ElButton native-type="submit" type="primary" :disabled="busy"
-        >保存通知设置</ElButton
-      >
+      <div class="actions">
+        <ElButton native-type="submit" type="primary" :disabled="busy"
+          >保存通知设置</ElButton
+        >
+      </div>
     </form>
   </section>
 </template>
+<style scoped>
+.toggle-grid,
+.schedule-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr));
+  gap: 12px;
+}
+.toggle-tile,
+.schedule-tile {
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: var(--surface-soft);
+  border: 1px solid var(--edge);
+}
+.toggle-tile {
+  display: flex !important;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 13px;
+  font-weight: 550;
+  color: var(--ink-soft);
+}
+.schedule-tile {
+  display: grid;
+  gap: 10px;
+}
+.schedule-head {
+  display: flex !important;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink);
+}
+.webhook-row {
+  margin: 18px 0 16px;
+}
+</style>

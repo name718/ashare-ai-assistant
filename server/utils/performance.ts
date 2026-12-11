@@ -3,6 +3,8 @@ import { netHistory, closedTradeStats } from "../../shared/account-review";
 import { Decimal } from "decimal.js";
 import { marks } from "./performance-marks";
 import { akshareQuotes } from "./akshare";
+import { monitor } from "./engine";
+import { tradingClock } from "../../shared/trading-schedule";
 import { performance, type History } from "../../shared/performance";
 import { ledgerView } from "../../shared/ledger";
 import { shDay, type Book } from "../../shared/types";
@@ -20,10 +22,38 @@ export function accountPerformance(b: Book) {
       for (const p of e.account.positions) codes.add(p.code);
     else if (!e.void) codes.add(e.fill.code);
   }
+  const inSession = !!tradingClock().session;
+  const cooldownMs = inSession
+    ? Math.min(1800, Math.max(60, b.settings.interval)) * 1000
+    : Math.max(600, b.settings.interval) * 1000;
+  const withSpot =
+    inSession && b.settings.feed === "akshare" && b.settings.interval < 300;
+  const liveByCode = new Map(
+    monitor.quotes.filter((q) => !q.warnings.length).map((q) => [q.code, q]),
+  );
   const history: History = {};
   const due: string[] = [];
   for (const code of codes) {
-    history[code] = marks(code);
+    const saved = { ...marks(code) };
+    const live = liveByCode.get(code);
+    if (live && b.settings.feed !== "demo") {
+      const liveTime = live.liveAt || live.at;
+      const liveDay = shDay(Date.parse(liveTime));
+      const localStamp = new Date(Date.parse(liveTime) + 8 * 3600000)
+        .toISOString()
+        .slice(0, 19)
+        .replace("T", " ");
+      const existing = saved[liveDay];
+      if (!existing || localStamp >= existing.time) {
+        saved[liveDay] = {
+          ...existing,
+          time: localStamp,
+          price: live.livePrice ?? live.price,
+          prev: existing?.prev ?? live.prev ?? undefined,
+        };
+      }
+    }
+    history[code] = saved;
     if (!loading.has(code) && (retry.get(code) || 0) <= Date.now())
       due.push(code);
   }
@@ -33,13 +63,13 @@ export function accountPerformance(b: Book) {
       for (let i = 0; i < due.length; i += 2) {
         const group = due.slice(i, i + 2);
         try {
-          await akshareQuotes(group);
+          await akshareQuotes(group, withSpot);
         } catch {
           /* Keep previously received prices, with their original timestamps. */
         } finally {
           for (const code of group) {
             loading.delete(code);
-            retry.set(code, Date.now() + 300000);
+            retry.set(code, Date.now() + cooldownMs);
           }
         }
       }

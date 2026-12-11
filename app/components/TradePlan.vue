@@ -57,6 +57,11 @@ async function confirmCash() {
     confirmedCash.value = "";
   }
 }
+const marketTone = computed(() => {
+  const trend = plan.value?.marketTrend;
+  if (!trend) return "is-pending";
+  return trend.close < trend.ma ? "is-weak" : "is-strong";
+});
 const poolRows = computed(() =>
   view.value.book.pool.map((p) => ({
     ...p,
@@ -79,9 +84,19 @@ const held = computed(() =>
       q && !q.warnings.length && stop
         ? holdingDiscipline(q.price, stop, h.available)
         : "";
-    return { h, p, band, discipline };
+    return { h, p, band, stop, discipline };
   }),
 );
+const tagTone = (label: string, hasBuy: boolean) =>
+  label.includes("已触发")
+    ? "danger"
+    : hasBuy
+      ? "primary"
+      : label.includes("偏弱") ||
+          label.includes("不足") ||
+          label.includes("下方")
+        ? "warning"
+        : "info";
 </script>
 <template>
   <section class="card trade-plan">
@@ -89,10 +104,11 @@ const held = computed(() =>
       <h2>买卖参考</h2>
       <ElButton
         type="primary"
+        size="small"
         :loading="mon.planning"
         :disabled="busy || mon.planning"
         @click="send('plan')"
-        >{{ mon.planning ? "分析中" : "选股" }}</ElButton
+        >{{ mon.planning ? "分析中…" : "重新选股" }}</ElButton
       >
     </header>
     <p
@@ -104,60 +120,116 @@ const held = computed(() =>
     >
       {{ mon.planMessage }}
     </p>
-    <p v-if="plan" class="market-mode" role="status">
-      {{
-        !plan.marketTrend
-          ? "大盘数据待更新 · 暂停新增买入"
-          : plan.marketTrend.close < plan.marketTrend.ma
-            ? "大盘偏弱 · 只跟踪持仓和观察股"
-            : "大盘筛选通过 · 等待个股买点"
-      }}
+    <div v-if="plan" class="market-pill" :class="marketTone" role="status">
+      <div class="market-pill-left">
+        <span class="regime-dot" />
+        <strong>{{
+          !plan.marketTrend
+            ? "大盘数据待更新 · 暂停新增买入"
+            : plan.marketTrend.close < plan.marketTrend.ma
+              ? "大盘偏弱 · 只跟踪持仓和观察股"
+              : "大盘筛选通过 · 等待个股买点"
+        }}</strong>
+      </div>
       <small v-if="plan.marketTrend"
-        >沪深 300 · {{ plan.marketTrend.day }} 收盘</small
+        >沪深 300 · {{ plan.marketTrend.day }} 收盘<template
+          v-if="plan.breadth"
+        >
+          · 主板上涨 {{ (plan.breadth.ratio * 100).toFixed(0) }}%</template
+        ></small
       >
-    </p>
+    </div>
+
     <div v-if="auto" class="allocation">
-      <small
-        >自动分配 · 总投入 {{ fmt(view.book.settings.budget) }} 元 · 每份
-        {{ fmt(allocation.tranche) }} 元</small
-      >
-      <p v-if="used"><b>本轮已买入，等待下一轮。</b></p>
-      <p v-else-if="first">
-        <b>优先观察 {{ first.name }}</b> · {{ fmt(first.low) }}–{{
-          fmt(first.high)
-        }}
-        元
-      </p>
-      <p v-else>
-        <b>{{
-          mon.planning ? "正在选股" : plan ? "本轮先观察" : "等待选股"
-        }}</b>
-      </p>
-      <p v-if="first && !used">
-        {{ needsCash ? "按预算试算" : "条件触发时参考" }}
-        {{ needsCash ? first.budgetQty : first.actualQty }} 股 · 约
-        {{
-          fmt(
-            estimatedDebit(
-              needsCash ? first.budgetQty : first.actualQty,
-              first.high,
-            ).toNumber(),
-          )
-        }}
-        元
-      </p>
-      <p v-if="needsCash" class="note">
-        还需核对一次券商可用现金。<ElButton
+      <div class="allocation-top">
+        <small
+          >自动分配（分 5 份）· 总投入 ¥{{ fmt(view.book.settings.budget) }} ·
+          每份 ¥{{ fmt(allocation.tranche) }}</small
+        >
+        <ElButton
+          v-if="first && !used"
           link
           type="primary"
-          @click="editingCash = !editingCash"
-          >核对现金</ElButton
+          size="small"
+          @click="emit('stock', first.code)"
+          >打开速抄单 ›</ElButton
         >
-      </p>
-      <p v-else class="note">
-        可用现金 {{ fmt(view.account.cash) }} 元 · 持仓成本
-        {{ fmt(allocation.invested) }} 元
-      </p>
+      </div>
+      <div v-if="used" class="allocation-state">
+        <b>本轮已登记买入，等待下一交易轮次。</b>
+      </div>
+      <div v-else-if="first" class="spotlight">
+        <div class="spotlight-head">
+          <button
+            type="button"
+            class="stock-link"
+            @click="emit('stock', first.code)"
+          >
+            {{ first.name }} <small>{{ first.code }}</small>
+          </button>
+          <span class="price-pill"
+            >¥{{ fmt(first.low) }} – {{ fmt(first.high) }}</span
+          >
+        </div>
+        <div class="spotlight-grid">
+          <div>
+            <small>{{ needsCash ? "按预算试算" : "触发参考股数" }}</small>
+            <b>{{ needsCash ? first.budgetQty : first.actualQty }} 股</b>
+          </div>
+          <div>
+            <small>预估成交额（含费）</small>
+            <b
+              >¥{{
+                fmt(
+                  estimatedDebit(
+                    needsCash ? first.budgetQty : first.actualQty,
+                    first.high,
+                  ).toNumber(),
+                )
+              }}</b
+            >
+          </div>
+          <div v-if="first.stop != null">
+            <small>保护线 / 预计风险</small>
+            <b class="risk-val"
+              >¥{{ fmt(first.stop) }}
+              <em v-if="first.actualQty"
+                >(-¥{{
+                  fmt(cashAtRisk(first.high, first.stop, first.actualQty)!)
+                }})</em
+              ></b
+            >
+          </div>
+        </div>
+      </div>
+      <div v-else class="allocation-state">
+        <b>{{
+          mon.planning
+            ? "正在筛选候选股…"
+            : plan
+              ? "本轮暂无达标买点，先观察"
+              : "点击右上角「重新选股」生成今日预案"
+        }}</b>
+      </div>
+
+      <div v-if="needsCash" class="cash-bar is-warn">
+        <span>还需核对一次券商可用现金，才能算出准确可买股数。</span>
+        <ElButton
+          link
+          type="primary"
+          size="small"
+          @click="editingCash = !editingCash"
+          >{{ editingCash ? "取消" : "核对现金" }}</ElButton
+        >
+      </div>
+      <div v-else class="cash-bar">
+        <span
+          >可用现金 <b>¥{{ fmt(view.account.cash) }}</b></span
+        >
+        <span
+          >已投入持仓成本 <b>¥{{ fmt(allocation.invested) }}</b></span
+        >
+      </div>
       <form
         v-if="editingCash && needsCash"
         class="cash-form"
@@ -177,72 +249,150 @@ const held = computed(() =>
         >
       </form>
     </div>
-    <p
-      v-for="p in buys.filter((p) => p.stop != null && !(auto && used))"
-      :key="p.code"
-      class="note"
+
+    <div
+      v-if="!auto && buys.some((p) => p.stop != null)"
+      class="risk-strip-list"
     >
-      {{ p.name }} · 保护线 {{ fmt(p.stop!) }} 元
-      <span v-if="p.actualQty">
-        · 跌至该线约亏
-        {{ fmt(cashAtRisk(p.high, p.stop, p.actualQty)!) }} 元（未含费用）</span
+      <div
+        v-for="p in buys.filter((p) => p.stop != null)"
+        :key="p.code"
+        class="risk-strip"
       >
-    </p>
-    <h3>股票池买入参考 · {{ poolRows.length }} 只</h3>
-    <p v-if="!poolRows.length">
-      <ElButton link type="primary" @click="emit('go', '股票池')"
+        <span
+          >{{ p.name }} · 保护线 <b>¥{{ fmt(p.stop!) }}</b></span
+        >
+        <small v-if="p.actualQty"
+          >跌至该线约亏 ¥{{
+            fmt(cashAtRisk(p.high, p.stop, p.actualQty)!)
+          }}（未含费）</small
+        >
+      </div>
+    </div>
+
+    <div class="subhead">
+      <h3>股票池买入参考</h3>
+      <small>{{ poolRows.length }} 只</small>
+    </div>
+    <p v-if="!poolRows.length" class="empty-inline">
+      尚未添加观察股，<ElButton
+        link
+        type="primary"
+        @click="emit('go', '股票池')"
         >去股票池添加</ElButton
       >
     </p>
-    <div v-for="row in poolRows" :key="row.code" class="review-row">
-      <ElButton link type="primary" @click="emit('stock', row.code)"
-        >{{ row.name }} · {{ row.code }}</ElButton
+    <div v-else class="item-list">
+      <div
+        v-for="row in poolRows"
+        :key="row.code"
+        class="plan-row"
+        role="button"
+        tabindex="0"
+        @click="emit('stock', row.code)"
+        @keydown.enter="emit('stock', row.code)"
       >
-      <span>{{
-        row.buy
-          ? fmt(row.buy.low) +
-            "–" +
-            fmt(row.buy.high) +
-            " 元 · 可买 " +
-            (auto && used ? 0 : row.buy.actualQty) +
-            " 股"
-          : ""
-      }}</span>
-      <ElTag :type="row.buy ? 'primary' : 'info'">{{
-        row.buy
-          ? auto && used
-            ? "本轮已登记"
-            : planStatus("buy", row.buy.basis, quote(row.code), mon.running)
-          : row.review?.status || (mon.planning ? "分析中" : "待分析")
-      }}</ElTag>
-    </div>
-    <template v-if="outside.length"
-      ><h3>池外新候选</h3>
-      <div v-for="p in outside" :key="p.code" class="plan-line">
-        <ElButton link type="primary" @click="emit('stock', p.code)"
-          >{{ p.name }} · {{ p.code }}</ElButton
-        ><span
-          >{{ fmt(p.low) }}–{{ fmt(p.high) }} 元 · 可买
-          {{ p.actualQty }} 股</span
+        <div class="plan-row-title">
+          <strong>{{ row.name }}</strong>
+          <small>{{ row.code }}</small>
+        </div>
+        <span v-if="row.buy" class="plan-row-mid">
+          ¥{{ fmt(row.buy.low) }}–{{ fmt(row.buy.high) }} ·
+          <b>{{ auto && used ? 0 : row.buy.actualQty }} 股</b>
+        </span>
+        <ElTag
+          size="small"
+          effect="light"
+          :type="
+            tagTone(
+              row.buy
+                ? auto && used
+                  ? '本轮已登记'
+                  : planStatus(
+                      'buy',
+                      row.buy.basis,
+                      quote(row.code),
+                      mon.running,
+                    )
+                : row.review?.status || (mon.planning ? '分析中' : '待分析'),
+              !!row.buy,
+            )
+          "
+          >{{
+            row.buy
+              ? auto && used
+                ? "本轮已登记"
+                : planStatus("buy", row.buy.basis, quote(row.code), mon.running)
+              : row.review?.status || (mon.planning ? "分析中" : "待分析")
+          }}</ElTag
         >
       </div>
-    </template>
-    <p v-if="plan?.marketWarning" class="note">{{ plan.marketWarning }}</p>
-    <h3>我的持仓</h3>
-    <p v-if="!held.length">
-      <ElButton link @click="emit('go', '我的账户')">录入持仓</ElButton>
-    </p>
-    <div v-for="{ h, p, discipline } in held" :key="h.code" class="plan-line">
-      <ElButton link type="primary" @click="emit('stock', h.code)"
-        >{{ p?.name || catalog[h.code] || h.code }} ·
-        {{ h.shares }} 股</ElButton
-      ><ElButton link type="primary" @click="emit('stock', h.code)"
-        >看买卖价 ›</ElButton
-      ><small v-if="discipline" class="holding-note">{{ discipline }}</small>
     </div>
+
+    <template v-if="outside.length">
+      <div class="subhead">
+        <h3>池外新候选</h3>
+        <small>{{ outside.length }} 只</small>
+      </div>
+      <div class="item-list">
+        <div
+          v-for="p in outside"
+          :key="p.code"
+          class="plan-row"
+          role="button"
+          tabindex="0"
+          @click="emit('stock', p.code)"
+          @keydown.enter="emit('stock', p.code)"
+        >
+          <div class="plan-row-title">
+            <strong>{{ p.name }}</strong>
+            <small>{{ p.code }}</small>
+          </div>
+          <span class="plan-row-mid"
+            >¥{{ fmt(p.low) }}–{{ fmt(p.high) }} ·
+            <b>{{ p.actualQty }} 股</b></span
+          >
+        </div>
+      </div>
+    </template>
+
+    <p v-if="plan?.marketWarning" class="note">{{ plan.marketWarning }}</p>
+
+    <div class="subhead">
+      <h3>我的持仓保护</h3>
+      <small>{{ held.length }} 只</small>
+    </div>
+    <p v-if="!held.length" class="empty-inline">
+      当前空仓，<ElButton link type="primary" @click="emit('go', '我的账户')"
+        >去录入持仓</ElButton
+      >
+    </p>
+    <div v-else class="item-list">
+      <div
+        v-for="{ h, p, stop, discipline } in held"
+        :key="h.code"
+        class="holding-row"
+        role="button"
+        tabindex="0"
+        @click="emit('stock', h.code)"
+        @keydown.enter="emit('stock', h.code)"
+      >
+        <div class="holding-row-top">
+          <div class="plan-row-title">
+            <strong>{{ p?.name || catalog[h.code] || h.code }}</strong>
+            <small>{{ h.shares }} 股（可卖 {{ h.available }}）</small>
+          </div>
+          <span class="holding-cta"
+            >{{ stop ? "保护线 ¥" + fmt(stop) : "看买卖价" }} ›</span
+          >
+        </div>
+        <small v-if="discipline" class="holding-note">{{ discipline }}</small>
+      </div>
+    </div>
+
     <ElCollapse v-if="plan"
-      ><ElCollapseItem title="看筛选依据"
-        ><p>
+      ><ElCollapseItem title="查看本轮筛选依据">
+        <p>
           {{ plan.analyst }} · {{ stamp(plan.generated) }}
           <span v-if="plan.scanned">
             · 全市场初筛：沪深主板 {{ plan.mainboard }} 只，符合初筛
@@ -253,12 +403,14 @@ const held = computed(() =>
           v-for="row in poolRows.filter((r) => r.review?.reason)"
           :key="row.code"
         >
-          {{ row.name }} · {{ row.review?.reason }}
+          <b>{{ row.name }}</b> · {{ row.review?.reason }}
         </p>
-        <p v-for="p in outside" :key="p.code">{{ p.name }} · {{ p.reason }}</p>
+        <p v-for="p in outside" :key="p.code">
+          <b>{{ p.name }}</b> · {{ p.reason }}
+        </p>
         <p v-for="{ h, p, band } in held" :key="h.code">
           <template v-if="p && band"
-            >{{ p.name }} · {{ p.reason }} ·
+            ><b>{{ p.name }}</b> · {{ p.reason }} ·
             {{ p.observeOnly ? "观察" : "减仓参考" }} {{ fmt(band.low) }}–{{
               fmt(band.high)
             }}
@@ -272,17 +424,150 @@ const held = computed(() =>
   </section>
 </template>
 <style scoped>
-.holding-note {
-  flex-basis: 100%;
-  margin-bottom: 5px;
+.market-pill {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 10px 13px;
+  border-radius: var(--radius-soft);
+  margin-bottom: 14px;
+  border: 1px solid var(--edge);
+  background: var(--surface-soft);
 }
-.market-mode small {
-  margin-left: 8px;
+.market-pill-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13.5px;
+}
+.regime-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #94a3b8;
+  flex-shrink: 0;
+}
+.market-pill.is-strong {
+  background: var(--loss-bg);
+  border-color: #c5e6d8;
+}
+.market-pill.is-strong .regime-dot {
+  background: #147d56;
+}
+.market-pill.is-strong strong {
+  color: #105e41;
+}
+.market-pill.is-weak {
+  background: var(--warn-bg);
+  border-color: #f0d7ac;
+}
+.market-pill.is-weak .regime-dot {
+  background: #c77710;
+}
+.market-pill.is-weak strong {
+  color: #854d0e;
 }
 .allocation {
-  padding: 12px;
-  background: #f4f7fb;
-  border-radius: 8px;
+  padding: 14px;
+  background: var(--surface-soft);
+  border: 1px solid var(--edge);
+  border-radius: 12px;
+  display: grid;
+  gap: 10px;
+}
+.allocation-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.allocation-state {
+  font-size: 14px;
+  color: var(--ink-soft);
+  padding: 4px 0;
+}
+.spotlight {
+  padding: 12px 14px;
+  background: var(--surface);
+  border: 1px solid #d5e0f5;
+  border-radius: 10px;
+  display: grid;
+  gap: 10px;
+}
+.spotlight-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.stock-link {
+  border: 0;
+  background: none;
+  padding: 0;
+  font: inherit;
+  font-size: 16px;
+  font-weight: 700;
+  color: var(--ink);
+  cursor: pointer;
+}
+.stock-link:hover {
+  color: var(--accent);
+}
+.stock-link small {
+  font-weight: 500;
+  margin-left: 4px;
+}
+.price-pill {
+  padding: 3px 10px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 660;
+  font-size: 14px;
+}
+.spotlight-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+  gap: 10px;
+  padding-top: 8px;
+  border-top: 1px solid var(--edge);
+}
+.spotlight-grid small {
+  display: block;
+  margin-bottom: 2px;
+}
+.spotlight-grid b {
+  font-size: 14.5px;
+  color: var(--ink);
+}
+.risk-val {
+  color: var(--warn) !important;
+}
+.risk-val em {
+  font-style: normal;
+  font-size: 12px;
+  font-weight: 500;
+}
+.cash-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  font-size: 12.5px;
+  color: var(--muted);
+  padding-top: 8px;
+  border-top: 1px dashed var(--edge-strong);
+}
+.cash-bar b {
+  color: var(--ink);
+}
+.cash-bar.is-warn {
+  color: var(--warn);
 }
 .cash-form {
   display: flex;
@@ -290,43 +575,97 @@ const held = computed(() =>
   gap: 10px;
   flex-wrap: wrap;
 }
-.review-row {
+.risk-strip-list {
+  display: grid;
+  gap: 6px;
+  margin-top: 10px;
+}
+.risk-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 8px 12px;
+  border-radius: 9px;
+  background: var(--warn-bg);
+  border: 1px solid #f0d7ac;
+  font-size: 13px;
+}
+.subhead {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  margin: 18px 0 8px;
+}
+.empty-inline {
+  font-size: 13px;
+  color: var(--muted);
+  padding: 8px 0;
+}
+.item-list {
+  display: grid;
+  gap: 6px;
+}
+.plan-row,
+.holding-row {
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--edge);
+  background: var(--surface);
+  cursor: pointer;
+  transition:
+    border-color 0.15s ease,
+    background-color 0.15s ease;
+}
+.plan-row:hover,
+.holding-row:hover {
+  border-color: var(--edge-strong);
+  background: var(--surface-soft);
+}
+.plan-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 6px 12px;
-  padding: 7px 0;
-  border-bottom: 1px solid var(--edge);
 }
-.review-row > span {
+.plan-row-title {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+}
+.plan-row-title strong {
+  font-size: 14px;
+  color: var(--ink);
+}
+.plan-row-mid {
   margin-left: auto;
   font-size: 13px;
+  color: var(--ink-soft);
 }
-
-.trade-plan {
-  margin-bottom: 16px;
+.holding-row {
+  display: grid;
+  gap: 5px;
 }
-.trade-plan h3 {
-  margin: 20px 0 8px;
-  font-size: 16px;
-}
-.trade-plan article {
-  padding: 12px 0;
-  border-top: 1px solid #e2e7ef;
-}
-.trade-plan p {
-  margin: 7px 0;
-  line-height: 1.6;
-}
-.trade-plan small {
-  color: #52627a;
-}
-.plan-line {
+.holding-row-top {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
   flex-wrap: wrap;
+}
+.holding-cta {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--accent);
+}
+.holding-note {
+  color: var(--muted);
+  line-height: 1.45;
+}
+.trade-plan p {
+  margin: 6px 0;
+  line-height: 1.6;
 }
 </style>

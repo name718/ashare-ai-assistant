@@ -5,6 +5,7 @@
   "type": "module",
   "imports": {
     "#paper-tracking": "./server/utils/paper-tracking.ts",
+    "#svc/*": "./server/utils/*.ts",
     "#desk/*": "./shared/*.ts"
   },
   "engines": {
@@ -19,7 +20,9 @@
     "typecheck": "nuxt typecheck",
     "test:integration": "node tests/integration.mjs",
     "format:check": "prettier --check app server shared tests nuxt.config.ts",
-    "test:schedule": "node tests/schedule-integration.mjs"
+    "test:schedule": "node tests/schedule-integration.mjs",
+    "backtest": "node --experimental-strip-types scripts/backtest.mjs",
+    "backup": "node scripts/backup-db.mjs"
   },
   "dependencies": {
     "@element-plus/icons-vue": "2.3.2",

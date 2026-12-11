@@ -54,6 +54,8 @@ export type Quote = {
   name: string;
   at: string;
   price: number;
+  livePrice?: number;
+  liveAt?: string;
   prev: number | null;
   barSource?: string;
   dailyAmount?: number;
@@ -66,6 +68,7 @@ export type Quote = {
   bars: Candle[];
   ma: number | null;
   atr: number | null;
+  mom20?: number | null;
   rvol: number | null;
   relative: number | null;
   industry: string;

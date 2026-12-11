@@ -15,6 +15,21 @@ const { state, send, busy, notice } = useDesk(),
   cfg = reactive(structuredClone(toRaw(state.value!.book.settings))),
   universe = ref(cfg.universe.join(", ")),
   token = ref("");
+const refreshOptions = [
+  { label: "1 分钟（推荐 · 实时价与盈亏）", value: 60 },
+  { label: "3 分钟（均衡）", value: 180 },
+  { label: "5 分钟（同步 5 分钟收线）", value: 300 },
+  { label: "10 分钟（低频省流）", value: 600 },
+  { label: "30 分钟（极简回看）", value: 1800 },
+];
+const intervalChoices = computed(() =>
+  refreshOptions.some((o) => o.value === cfg.interval)
+    ? refreshOptions
+    : [
+        { label: `自定义（${cfg.interval} 秒）`, value: cfg.interval },
+        ...refreshOptions,
+      ],
+);
 cfg.hideReportAmounts ??= true;
 cfg.budgetMode ??= "custom";
 cfg.tradeAmount ??= cfg.single;
@@ -100,19 +115,18 @@ async function test() {
             "
         /></label>
         <label
-          >刷新间隔（秒）<ElInputNumber
-            v-model="cfg.interval"
-            :min="5"
-            :max="300"
-            :precision="0"
-            controls-position="right"
-            required
-        /></label>
+          >连续竞价刷新频率<ElSelect v-model="cfg.interval"
+            ><ElOption
+              v-for="opt in intervalChoices"
+              :key="opt.value"
+              :label="opt.label"
+              :value="opt.value" /></ElSelect
+        ></label>
       </div>
       <p v-if="cfg.feed === 'akshare'" class="note">
-        免费研究模式跟踪持仓和股票池，盘中至少间隔 60
-        秒刷新。收盘后可以回看，无需令牌。开启自动选股后，按预算扫描沪深主板普通
-        A 股，候选通过复核后自动入池。
+        仅在连续竞价时段（9:30–11:30、13:00–15:00）按所选 1 / 3 / 5 / 10 / 30
+        分钟刷新实时股价、持仓金额与每日盈亏；午休及休市自动切为低频缓存，不耗流量。选
+        1–3 分钟时拉取 1 分钟实时参考价，买卖触发提醒仍以 5 分钟收线确认为准。
       </p>
       <h3 class="section-heading">买入预算</h3>
       <ElRadioGroup v-model="cfg.budgetMode" aria-label="预算模式"

@@ -33,6 +33,7 @@ export function refreshIndex() {
             day: z.string().date(),
             close: z.number().positive(),
             ma: z.number().positive(),
+            mom20: z.number().nullable().optional(),
           }),
         )
         .parse(JSON.parse(stdout));

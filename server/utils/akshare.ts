@@ -61,17 +61,28 @@ function loadDaily(
   dailyRequests.set(code, entry);
   return entry.job;
 }
-export async function akshareQuotes(codes: string[]): Promise<Quote[]> {
+export async function akshareQuotes(
+  codes: string[],
+  withSpot = false,
+): Promise<Quote[]> {
   const found: Quote[] = [],
     failed: string[] = [];
   async function load(code: string) {
     try {
       const { stdout } = await run(
         process.env.AKSHARE_PYTHON || resolve(".venv-akshare/bin/python"),
-        [resolve("scripts/akshare_bars.py"), code],
+        [
+          resolve("scripts/akshare_bars.py"),
+          code,
+          ...(withSpot ? ["--spot"] : []),
+        ],
         { timeout: 35000, killSignal: "SIGKILL", maxBuffer: 2 * 1024 * 1024 },
       );
-      const raw = JSON.parse(stdout) as { bars: Candle[]; provider: string };
+      const raw = JSON.parse(stdout) as {
+        bars: Candle[];
+        provider: string;
+        spot?: { t: string; price: number };
+      };
       const history = closedSessionBars(raw.bars);
       const last = history.at(-1);
       if (!last) throw new Error("missing candles");
@@ -123,16 +134,32 @@ export async function akshareQuotes(codes: string[]): Promise<Quote[]> {
       const bars = history.filter(
         (b) => b.t.slice(0, 10) === last.t.slice(0, 10),
       );
+      const at = new Date(last.t.replace(" ", "T") + "+08:00").toISOString();
+      const spotAt =
+        raw.spot && raw.spot.price > 0 && raw.spot.t.length >= 16
+          ? new Date(raw.spot.t.replace(" ", "T") + "+08:00").toISOString()
+          : undefined;
+      const useSpot =
+        !!spotAt &&
+        Number.isFinite(Date.parse(spotAt)) &&
+        spotAt >= at &&
+        raw.spot!.t.slice(0, 10) === quoteDay;
       const q: Quote = {
         code,
         name: catalog[code] || code,
-        at: new Date(last.t.replace(" ", "T") + "+08:00").toISOString(),
+        at,
         price: last.c,
+        livePrice: useSpot ? raw.spot!.price : last.c,
+        liveAt: useSpot ? spotAt : at,
         prev: null,
         bars,
         indicatorDay: aligned ? quoteDay : null,
         ma: aligned ? trend(adjusted) : null,
         atr: aligned ? wilderAtr(adjusted) : null,
+        mom20:
+          aligned && adjusted.length >= 21 && adjusted.at(-21)!.c > 0
+            ? adjusted.at(-1)!.c / adjusted.at(-21)!.c - 1
+            : null,
         dailyAmount: basis ? saved[basis.day]?.daily?.amount : undefined,
         rvol: null,
         relative: null,

@@ -130,6 +130,8 @@ test("保护线次日才生效，收盘下跌不放宽，旧账缺少日线不�
   const x = sellReferences([buy], q, history, 200, now)[0]!;
   assert.equal(x.target, 4.5);
   assert.ok(x.nextLine! > x.target!);
+  // +20% gain (5.0 -> 6.0) should tighten protection multiple to 1.2x ATR
+  assert.equal(x.atrMultiple, 1.2);
   assert.equal(
     sellReferences(
       [buy],

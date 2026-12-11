@@ -39,6 +39,40 @@ def numeric(v):
         return None
 
 
+def yoy(curr, prev):
+    if curr is None or prev is None or abs(prev) < 1e-6:
+        return None
+    return round((curr - prev) / abs(prev) * 100, 2)
+
+
+def earnings(code):
+    try:
+        df = ak.stock_financial_abstract(symbol=code)
+        periods = [str(c) for c in df.columns if re.fullmatch(r"\d{8}", str(c))]
+        if not periods:
+            return None
+        latest = periods[0]
+        prev = str(int(latest[:4]) - 1) + latest[4:]
+        rows = {str(r["指标"]): r for r in df.to_dict("records")}
+        def pick(name, col):
+            return numeric(rows.get(name, {}).get(col)) if col in periods else None
+        rev, prev_rev = pick("营业总收入", latest), pick("营业总收入", prev)
+        profit, prev_profit = pick("归母净利润", latest), pick("归母净利润", prev)
+        deducted, prev_deducted = pick("扣非净利润", latest), pick("扣非净利润", prev)
+        if rev is None and profit is None and deducted is None:
+            return None
+        return dict(
+            period=f"{latest[:4]}-{latest[4:6]}-{latest[6:]}",
+            revenue=rev,
+            revYoy=yoy(rev, prev_rev),
+            profit=profit,
+            profitYoy=yoy(profit, prev_profit),
+            deductedYoy=yoy(deducted, prev_deducted),
+        )
+    except Exception:
+        return None
+
+
 def fetch(code):
     ann = news = None
     try:
@@ -79,7 +113,7 @@ def fetch(code):
         except Exception:
             pass
     return dict(code=code, industry=info.get('行业') or None, cap=numeric(info.get('总市值') or val.get('资产净值/总市值')),
-                pe=numeric(val.get('市盈率(TTM)')),pb=numeric(val.get('市净率')),ann=ann,news=news)
+                pe=numeric(val.get('市盈率(TTM)')),pb=numeric(val.get('市净率')),ann=ann,news=news,earnings=earnings(code))
 
 
 if __name__=='__main__':

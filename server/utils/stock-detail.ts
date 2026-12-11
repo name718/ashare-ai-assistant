@@ -21,15 +21,16 @@ import {
   estimatedDebit,
 } from "../../shared/ledger";
 import { shDay, type Quote } from "../../shared/types";
+import { tradingClock } from "../../shared/trading-schedule";
 
 const recent = new Map<string, { ts: number; q: Quote }>();
 const pending = new Map<string, Promise<Quote>>();
-async function load(code: string) {
+async function load(code: string, ttlMs: number, withSpot: boolean) {
   const old = recent.get(code);
-  if (old && Date.now() - old.ts < 60000) return old.q;
+  if (old && Date.now() - old.ts < ttlMs) return old.q;
   const existing = pending.get(code);
   if (existing) return existing;
-  const job = akshareQuotes([code])
+  const job = akshareQuotes([code], withSpot)
     .then(([q]) => {
       if (!q) throw Error("暂时无法取得行情");
       if (recent.size >= 180) recent.delete(recent.keys().next().value!);
@@ -41,8 +42,12 @@ async function load(code: string) {
   return job;
 }
 export async function stockDetail(code: string) {
-  const q = await load(code),
-    b = book(),
+  const b = book();
+  const inSession = !!tradingClock().session;
+  const ttlMs = inSession
+    ? Math.min(300_000, Math.max(30_000, b.settings.interval * 1000))
+    : Math.max(300_000, b.settings.interval * 1000);
+  const q = await load(code, ttlMs, inSession && b.settings.interval < 300),
     account = ledgerView(b.ledger, settledDay()),
     prices: Record<string, number> = {};
   const held = account.positions.find((p) => p.code === code);
@@ -102,6 +107,7 @@ export async function stockDetail(code: string) {
         q.ma,
         q.atr,
         q.dailyAmount,
+        q.mom20,
       )
     : "日线样本不足";
   const exits = sellReferences(b.ledger, q, history, held?.available || 0);
@@ -131,6 +137,8 @@ export async function stockDetail(code: string) {
     day,
     at: q.at,
     price: q.price,
+    livePrice: q.livePrice ?? q.price,
+    liveAt: q.liveAt ?? q.at,
     basis,
     band,
     qty: actual,
@@ -142,7 +150,7 @@ export async function stockDetail(code: string) {
         : null,
     holdingReturn:
       held && Number(held.cost) > 0
-        ? (q.price / Number(held.cost) - 1) * 100
+        ? ((q.livePrice ?? q.price) / Number(held.cost) - 1) * 100
         : null,
     cash: account.cash,
     distribution: estimate(history, day),

@@ -50,7 +50,23 @@ const user = ref(""),
   password = ref(""),
   selected = ref(""),
   linked = ref<Idea | null>(null),
-  filter = ref("");
+  filter = ref(""),
+  recordTab = ref<string>("全部");
+const recordTabs = [
+  "全部",
+  "提醒成绩单",
+  "实盘成交",
+  "建议与到价",
+  "变更历史",
+] as const;
+const tagType = (label: string) =>
+  label === "均线上方" || label === "成交额达标"
+    ? "success"
+    : label === "均线下方" || label === "成交额偏低" || label === "待更新"
+      ? "warning"
+      : label.startsWith("保护线") || label.startsWith("买点下沿")
+        ? "primary"
+        : "info";
 const detailCode = ref(""),
   drawer = ref(false);
 function openStock(code: string) {
@@ -145,7 +161,12 @@ const watchRows = computed(() =>
         }
       }
     }
-    return { ...p, price: q?.price, tags, day: q?.basis?.day };
+    return {
+      ...p,
+      price: q?.livePrice ?? q?.price,
+      tags,
+      day: q?.basis?.day,
+    };
   }),
 );
 const researchCount = computed(
@@ -326,27 +347,52 @@ function describe(i: Idea) {
             ></ElMenu
           >
         </nav>
-        <ElButton class="exit" text :icon="SwitchButton" @click="logout"
-          >退出登录</ElButton
-        >
+        <div class="aside-footer">
+          <div class="aside-status" role="status">
+            <div class="aside-status-row">
+              <span
+                class="pulse-dot"
+                :class="{ 'is-live': state.monitor.running }"
+              />
+              <span>{{
+                state.monitor.running ? "后台盯盘中" : "监控已暂停"
+              }}</span>
+            </div>
+            <small>{{ state.monitor.message }}</small>
+          </div>
+          <ElButton class="exit" text :icon="SwitchButton" @click="logout"
+            >退出登录</ElButton
+          >
+        </div>
       </aside>
       <main>
         <div class="topline">
           <span class="breadcrumb"
             ><ElIcon><Monitor /></ElIcon>个人工作台 <i>/</i> {{ tab }}</span
           >
-          <ElTag
-            round
-            effect="plain"
-            :type="state.book.settings.feed === 'demo' ? 'warning' : 'success'"
-            >{{
-              state.book.settings.feed === "akshare"
-                ? "AKShare · 研究行情"
-                : state.book.settings.feed === "demo"
-                  ? "合成行情"
-                  : "Tushare 行情"
-            }}</ElTag
-          >
+          <div class="topline-right">
+            <ElTag
+              round
+              size="small"
+              :type="state.monitor.running ? 'success' : 'info'"
+              >{{ state.monitor.running ? "监控运行中" : "已暂停" }}</ElTag
+            >
+            <ElTag
+              round
+              size="small"
+              effect="plain"
+              :type="
+                state.book.settings.feed === 'demo' ? 'warning' : 'primary'
+              "
+              >{{
+                state.book.settings.feed === "akshare"
+                  ? "AKShare · 研究行情"
+                  : state.book.settings.feed === "demo"
+                    ? "合成行情"
+                    : "Tushare 行情"
+              }}</ElTag
+            >
+          </div>
         </div>
         <div class="page-title">
           <div>
@@ -360,20 +406,21 @@ function describe(i: Idea) {
                     : tab === "股票池"
                       ? "个人观察与 AI 入池"
                       : tab === "操盘记录"
-                        ? "建议、真实成交与变更历史"
-                        : "行情、资金约束与本机分析器"
+                        ? "提醒成绩单、建议、真实成交与变更历史"
+                        : "行情、盯盘通知、资金约束与分析器"
               }}
             </p>
           </div>
-          <ElButton
-            :icon="state.monitor.running ? VideoPause : VideoPlay"
-            v-if="tab === '交易台'"
-            type="primary"
-            :disabled="busy"
-            @click="send(state.monitor.running ? 'pause' : 'start')"
-          >
-            {{ state.monitor.running ? "暂停监控" : "开始监控" }}
-          </ElButton>
+          <div v-if="tab === '交易台'" class="page-actions">
+            <ElButton
+              :icon="state.monitor.running ? VideoPause : VideoPlay"
+              :type="state.monitor.running ? 'default' : 'primary'"
+              :disabled="busy"
+              @click="send(state.monitor.running ? 'pause' : 'start')"
+            >
+              {{ state.monitor.running ? "暂停监控" : "开始监控" }}
+            </ElButton>
+          </div>
         </div>
         <section
           v-if="
@@ -382,17 +429,36 @@ function describe(i: Idea) {
             todayCue
           "
           class="today-cue"
+          :class="{
+            'is-paused': !state.monitor.running,
+            'is-sell': todayCue.ready && todayCue.side === '卖出',
+            'is-ready': todayCue.ready && todayCue.side === '买入',
+          }"
           aria-live="polite"
         >
-          <div>
-            <small>今日行动结论</small><strong>{{ todayCue.text }}</strong>
+          <div class="today-cue-body">
+            <small>{{
+              todayCue.ready
+                ? "立即核对 · " + todayCue.side + "信号已确认"
+                : "今日行动结论"
+            }}</small
+            ><strong>{{ todayCue.text }}</strong>
           </div>
           <ElButton
             v-if="todayCue.code"
-            link
             type="primary"
+            size="small"
+            plain
             @click="openStock(todayCue.code)"
-            >看个股</ElButton
+            >查看下单参考 ›</ElButton
+          >
+          <ElButton
+            v-else-if="!state.monitor.running"
+            type="primary"
+            size="small"
+            :disabled="busy"
+            @click="send('start')"
+            >开启监控</ElButton
           >
         </section>
         <ElAlert
@@ -455,12 +521,14 @@ function describe(i: Idea) {
               >
             </article>
           </div>
-          <TradePlan
+          <div
             v-if="state.book.settings.feed === 'akshare'"
-            @go="go"
-            @stock="openStock"
-          />
-          <PerformancePanel />
+            class="desk-primary"
+          >
+            <TradePlan @go="go" @stock="openStock" />
+            <PerformancePanel />
+          </div>
+          <PerformancePanel v-else />
           <div class="marketgrid">
             <section class="card">
               <header>
@@ -482,9 +550,15 @@ function describe(i: Idea) {
                 ><div class="charthead">
                   <div>
                     <strong>{{ quote.name }}</strong
-                    ><small>{{ quote.code }} · 5 分钟</small>
+                    ><small
+                      >{{ quote.code }} · 5 分钟 K 线<template
+                        v-if="quote.liveAt && quote.liveAt !== quote.at"
+                      >
+                        · 实时 {{ stamp(quote.liveAt).slice(-5) }}</template
+                      ></small
+                    >
                   </div>
-                  <b>{{ fmt(quote.price) }}</b>
+                  <b>{{ fmt(quote.livePrice ?? quote.price) }}</b>
                 </div>
                 <LazyPriceChart
                   :bars="quote.bars"
@@ -562,33 +636,50 @@ function describe(i: Idea) {
               <p v-if="!state.book.pool.length" class="empty">
                 尚未加入观察股票
               </p>
-              <ElButton
-                class="quote-row"
-                v-for="p in watchRows"
-                :key="p.code"
-                @click="
-                  selected = p.code;
-                  if (state.book.settings.feed === 'akshare') openStock(p.code);
-                "
-              >
-                <span
-                  >{{ p.name }}<small>{{ p.code }} · {{ p.source }}</small>
-                  <span
-                    v-if="p.tags.length"
-                    class="watch-tags"
-                    :title="p.day ? p.day + ' 收盘筛选' : undefined"
-                  >
-                    <ElTag
-                      size="small"
-                      type="info"
-                      effect="plain"
-                      v-for="label in p.tags"
-                      :key="label"
-                      >{{ label }}</ElTag
+              <div v-else class="watch-list">
+                <div
+                  class="watch-item"
+                  :class="{ 'is-active': quote?.code === p.code }"
+                  v-for="p in watchRows"
+                  :key="p.code"
+                  role="button"
+                  tabindex="0"
+                  @click="selected = p.code"
+                  @keydown.enter="selected = p.code"
+                >
+                  <div class="watch-main">
+                    <div class="watch-title">
+                      <strong>{{ p.name }}</strong>
+                      <small>{{ p.code }} · {{ p.source }}</small>
+                    </div>
+                    <div
+                      v-if="p.tags.length"
+                      class="watch-tags"
+                      :title="p.day ? p.day + ' 收盘筛选' : undefined"
                     >
-                  </span></span
-                ><b>{{ p.price ?? "—" }}</b>
-              </ElButton>
+                      <ElTag
+                        size="small"
+                        :type="tagType(label)"
+                        effect="light"
+                        v-for="label in p.tags"
+                        :key="label"
+                        >{{ label }}</ElTag
+                      >
+                    </div>
+                  </div>
+                  <div class="watch-side">
+                    <b>{{ p.price == null ? "—" : "¥" + fmt(p.price) }}</b>
+                    <ElButton
+                      v-if="state.book.settings.feed === 'akshare'"
+                      link
+                      size="small"
+                      type="primary"
+                      @click.stop="openStock(p.code)"
+                      >详情 ›</ElButton
+                    >
+                  </div>
+                </div>
+              </div>
             </section>
           </div>
           <ResearchAlerts
@@ -675,15 +766,37 @@ function describe(i: Idea) {
           @done="linked = null"
         /><SettingsPanel v-if="tab === '系统设置'" />
         <template v-if="tab === '操盘记录'"
-          ><PaperReport /><ElInput
-            clearable
-            :prefix-icon="Search"
-            class="filter"
-            v-model="filter"
-            placeholder="按股票代码筛选"
-            aria-label="筛选记录"
+          ><div class="records-toolbar">
+            <div class="record-tabs" role="tablist" aria-label="记录分类">
+              <button
+                v-for="rt in recordTabs"
+                :key="rt"
+                type="button"
+                role="tab"
+                class="record-tab"
+                :class="{ 'is-active': recordTab === rt }"
+                :aria-selected="recordTab === rt"
+                @click="recordTab = rt"
+              >
+                {{ rt }}
+              </button>
+            </div>
+            <ElInput
+              clearable
+              :prefix-icon="Search"
+              class="filter"
+              v-model="filter"
+              placeholder="按股票代码筛选"
+              aria-label="筛选记录"
+            />
+          </div>
+          <PaperReport
+            v-if="recordTab === '全部' || recordTab === '提醒成绩单'"
           />
-          <section class="card">
+          <section
+            v-if="recordTab === '全部' || recordTab === '建议与到价'"
+            class="card"
+          >
             <header><h2>分析建议</h2></header>
             <p v-if="!records.length" class="empty">暂无匹配的建议</p>
             <article class="rowbox" v-for="i in records" :key="i.id">
@@ -699,7 +812,7 @@ function describe(i: Idea) {
                   }}
                   {{ i.qty }} 股
                 </h3>
-                <span>{{ i.status }}</span>
+                <ElTag size="small" round>{{ i.status }}</ElTag>
               </div>
               <p>{{ i.reason }}</p>
               <small
@@ -728,42 +841,64 @@ function describe(i: Idea) {
               </ElButton>
             </article>
           </section>
-          <section class="card">
+          <section
+            v-if="recordTab === '全部' || recordTab === '实盘成交'"
+            class="card"
+          >
             <header><h2>实际成交</h2></header>
             <p v-if="!fills.length" class="empty">尚未登记成交</p>
             <div class="rowbox" v-for="e in fills" :key="e.id">
               <div class="line">
                 <h3>
+                  {{ catalog[e.fill.code] || e.fill.code }} ·
                   {{ e.fill.code }} ·
                   {{ e.fill.side === "buy" ? "买入" : "卖出" }}
                   {{ e.fill.qty }} 股
                 </h3>
-                <span>{{
-                  e.void ? "已撤销" : e.fill.idea ? "关联建议" : "自主交易"
-                }}</span>
+                <ElTag
+                  size="small"
+                  round
+                  :type="e.void ? 'info' : e.fill.idea ? 'primary' : 'warning'"
+                  >{{
+                    e.void ? "已撤销" : e.fill.idea ? "关联建议" : "自主交易"
+                  }}</ElTag
+                >
               </div>
               <p>
-                {{ stamp(e.at) }} · 成交价 {{ e.fill.price }} · 费用
-                {{ e.fill.fee }} 元
+                {{ stamp(e.at) }} · 成交价 ¥{{ e.fill.price }} · 费用 ¥{{
+                  e.fill.fee
+                }}
               </p>
-              <ElButton v-if="!e.void" @click="send('void', { id: e.id })">
+              <ElButton
+                v-if="!e.void"
+                size="small"
+                @click="send('void', { id: e.id })"
+              >
                 撤销误录
               </ElButton>
             </div>
           </section>
-          <section class="card">
+          <section
+            v-if="recordTab === '全部' || recordTab === '建议与到价'"
+            class="card"
+          >
             <header><h2>个股到价记录</h2></header>
-            <p v-if="!state.alerts.length">暂无到价记录。</p>
-            <p
+            <p v-if="!state.alerts.length" class="empty">暂无到价记录。</p>
+            <div
+              class="rowbox"
               v-for="a in state.alerts.filter(
                 (x) => !filter || x.code.includes(filter),
               )"
               :key="a.id"
             >
-              {{ stamp(a.time) }} · {{ alertText(a) }}
-            </p>
+              <small>{{ stamp(a.time) }}</small>
+              <p>{{ alertText(a) }}</p>
+            </div>
           </section>
-          <section class="card">
+          <section
+            v-if="recordTab === '全部' || recordTab === '变更历史'"
+            class="card"
+          >
             <header><h2>变更历史</h2></header>
             <p
               class="rowbox"

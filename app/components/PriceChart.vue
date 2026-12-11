@@ -35,15 +35,15 @@ const layout = computed(() =>
     props.bars,
     [
       ...(props.cost
-        ? [{ name: "持仓成本", price: props.cost, color: "#576a80" }]
+        ? [{ name: "持仓成本", price: props.cost, color: "#4e627a" }]
         : []),
       ...(props.holdingStops ?? []).map((price) => ({
         name: "持仓保护线",
         price,
-        color: "#936018",
+        color: "#b4690e",
       })),
       ...(props.holdingStops === undefined && props.stop
-        ? [{ name: "买入保护线", price: props.stop, color: "#936018" }]
+        ? [{ name: "买入保护线", price: props.stop, color: "#b4690e" }]
         : []),
     ],
     props.band,
@@ -118,10 +118,10 @@ function draw() {
         },
         data: b.map((v) => [v.o, v.c, v.l, v.h]),
         itemStyle: {
-          color: "#b83432",
-          borderColor: "#c26450",
-          color0: "#13744f",
-          borderColor0: "#43836b",
+          color: "#c93b37",
+          borderColor: "#b8322e",
+          color0: "#147d56",
+          borderColor0: "#116b49",
         },
       },
       {
@@ -132,7 +132,12 @@ function draw() {
         data: b.map((v) => ({
           value: v.v,
           itemStyle: {
-            color: v.c === v.o ? "#87919c" : v.c > v.o ? "#b83432" : "#13744f",
+            color:
+              v.c === v.o
+                ? "#94a3b8"
+                : v.c > v.o
+                  ? "rgba(201,59,55,0.65)"
+                  : "rgba(20,125,86,0.65)",
           },
         })),
       },
