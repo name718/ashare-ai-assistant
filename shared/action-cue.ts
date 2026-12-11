@@ -32,6 +32,7 @@ export type Cue = {
   price?: string;
   qty?: number;
   ready?: boolean;
+  range?: { low: number; high: number };
 };
 const bandText = (b: { low: number; high: number }) =>
   b.low.toFixed(2) + "–" + b.high.toFixed(2) + " 元";
@@ -99,6 +100,7 @@ export function actionCue(view: Desk, only?: string, now = Date.now()): Cue {
       return {
         code: p.code,
         side: "卖出",
+        range: referenceBand(h.basis, "sell"),
         price,
         qty,
         ready: true,
@@ -167,6 +169,7 @@ export function actionCue(view: Desk, only?: string, now = Date.now()): Cue {
     return {
       code: row.code,
       side: "买入",
+      range: { low: row.low, high: row.high },
       price,
       qty,
       ready,

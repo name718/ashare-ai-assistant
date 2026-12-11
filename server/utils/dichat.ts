@@ -1,3 +1,8 @@
+import {
+  archiveTrade,
+  type PaperEvidence,
+  type TradeSnapshot,
+} from "#paper-tracking";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { shDay } from "#desk/types";
@@ -114,7 +119,19 @@ db.exec(`CREATE TABLE IF NOT EXISTS dichat_outbox(
   id TEXT PRIMARY KEY, text TEXT NOT NULL, expires INTEGER NOT NULL,
   next INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT '待发送'
 )`);
-export function enqueueSignal(id: string, text: string, expires: number) {
+if (
+  !db
+    .prepare("PRAGMA table_info(dichat_outbox)")
+    .all()
+    .some((r) => r.name === "paperSnapshot")
+)
+  db.exec("ALTER TABLE dichat_outbox ADD COLUMN paperSnapshot TEXT");
+export function enqueueSignal(
+  id: string,
+  text: string,
+  expires: number,
+  paperSnapshot: string | null = null,
+) {
   if (
     !webhook() ||
     expires <= Date.now() ||
@@ -122,8 +139,8 @@ export function enqueueSignal(id: string, text: string, expires: number) {
   )
     return;
   db.prepare(
-    "INSERT OR IGNORE INTO dichat_outbox(id,text,expires,next) VALUES(?,?,?,?)",
-  ).run(id, text, expires, Date.now());
+    "INSERT OR IGNORE INTO dichat_outbox(id,text,expires,next,paperSnapshot) VALUES(?,?,?,?,?)",
+  ).run(id, text, expires, Date.now(), paperSnapshot);
 }
 export function alreadyQueued(id: string) {
   return !!db.prepare("SELECT 1 FROM dichat_outbox WHERE id=?").get(id);
@@ -156,7 +173,7 @@ export async function deliverSignals(includeTrades = true) {
     ).run(now);
     const row = db
       .prepare(
-        "SELECT id,text,attempts,expires FROM dichat_outbox WHERE status='待发送' AND next<=? AND (?=1 OR id LIKE 'report/%' OR id LIKE 'health/%') ORDER BY rowid LIMIT 1",
+        "SELECT id,text,attempts,expires,paperSnapshot FROM dichat_outbox WHERE status='待发送' AND next<=? AND (?=1 OR id LIKE 'report/%' OR id LIKE 'health/%') ORDER BY rowid LIMIT 1",
       )
       .get(now, includeTrades ? 1 : 0);
     if (!row) return;
@@ -169,10 +186,10 @@ export async function deliverSignals(includeTrades = true) {
     if (!claim.changes) return;
     let ok = false,
       retryable = false;
+    let text = String(row.text);
     try {
       // Read the deadline from the queue so retries and pre-upgrade pending alerts
       // display the same deadline the sender actually enforces.
-      let text = String(row.text);
       if (/^\*\*观市 · (买入|卖出)提醒\*\*\n/.test(text)) {
         const expiry = beijingTime(Number(row.expires));
         text = text.replace(
@@ -204,20 +221,34 @@ export async function deliverSignals(includeTrades = true) {
       ].includes(cause);
     }
     const attempts = Number(row.attempts) + 1;
-    db.prepare(
-      "UPDATE dichat_outbox SET status=?,attempts=?,next=? WHERE id=? AND status='投递待确认'",
-    ).run(
-      ok
-        ? "已发送"
-        : !retryable
-          ? "投递待确认"
-          : now + 5000 * 2 ** Math.min(attempts, 5) >= Number(row.expires)
-            ? "投递失败"
-            : "待发送",
-      attempts,
-      now + 5000 * 2 ** Math.min(attempts - 1, 5),
-      String(row.id),
-    );
+    db.exec("SAVEPOINT paper_receipt");
+    try {
+      if (ok && row.paperSnapshot)
+        archiveTrade(
+          String(row.id),
+          String(row.paperSnapshot),
+          text,
+          Date.now(),
+        );
+      db.prepare(
+        "UPDATE dichat_outbox SET status=?,attempts=?,next=? WHERE id=? AND status='投递待确认'",
+      ).run(
+        ok
+          ? "已发送"
+          : !retryable
+            ? "投递待确认"
+            : now + 5000 * 2 ** Math.min(attempts, 5) >= Number(row.expires)
+              ? "投递失败"
+              : "待发送",
+        attempts,
+        now + 5000 * 2 ** Math.min(attempts - 1, 5),
+        String(row.id),
+      );
+      db.exec("RELEASE paper_receipt");
+    } catch (e) {
+      db.exec("ROLLBACK TO paper_receipt; RELEASE paper_receipt");
+      throw e;
+    }
   } finally {
     busy = false;
   }
@@ -228,16 +259,10 @@ function beijingTime(time: number) {
     hour12: false,
   });
 }
-export function enqueueTradeAlert(alert: {
-  side: "买入" | "卖出";
-  code: string;
-  price: string;
-  qty: number;
-  at: string;
-  current: number;
-  line?: number | null;
-  expires: number;
-}) {
+export function enqueueTradeAlert(
+  alert: TradeSnapshot,
+  evidence?: PaperEvidence,
+) {
   const { side, code, price, qty, at, current, line, expires } = alert;
   const id = ["signal", shDay(Date.parse(at)), code].join("/");
   // An unsuffixed key created by the previous version already consumed one direction.
@@ -249,5 +274,10 @@ export function enqueueTradeAlert(alert: {
   const time = beijingTime(Date.parse(at));
   const text = `**观市 · ${side}提醒**\n股票 ${code}\n现价 ${current.toFixed(2)} 元 · 保护线 ${line?.toFixed(2) ?? "待核对"}
 参考价 ${price} · ${qty} 股\n行情时间 ${time}（北京时间）\n请在券商核对现价后手动决定。`;
-  enqueueSignal(id + "/" + side, text, expires);
+  enqueueSignal(
+    id + "/" + side,
+    text,
+    expires,
+    evidence ? JSON.stringify({ ...alert, evidence }) : null,
+  );
 }

@@ -4,6 +4,7 @@
   "private": true,
   "type": "module",
   "imports": {
+    "#paper-tracking": "./server/utils/paper-tracking.ts",
     "#desk/*": "./shared/*.ts"
   },
   "engines": {

@@ -675,7 +675,7 @@ function describe(i: Idea) {
           @done="linked = null"
         /><SettingsPanel v-if="tab === '系统设置'" />
         <template v-if="tab === '操盘记录'"
-          ><ElInput
+          ><PaperReport /><ElInput
             clearable
             :prefix-icon="Search"
             class="filter"

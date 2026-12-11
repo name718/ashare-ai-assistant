@@ -1,3 +1,4 @@
+import { paperReport } from "#paper-tracking";
 import { stockDetail, stockAlerts } from "../utils/stock-detail";
 import { accountPerformance } from "../utils/performance";
 import {
@@ -172,6 +173,17 @@ export default defineEventHandler(async (event) => {
         message: "个股行情暂不可用，请稍后重试",
       });
     }
+  }
+  if (action === "paper" && method === "GET") {
+    const page = z.coerce
+      .number()
+      .int()
+      .min(1)
+      .max(100000)
+      .safeParse(getQuery(event).page ?? 1);
+    if (!page.success)
+      throw createError({ statusCode: 400, message: "页码无效" });
+    return paperReport(page.data);
   }
   if (action === "performance" && method === "GET")
     return accountPerformance(book());

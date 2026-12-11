@@ -1,3 +1,4 @@
+import { observePaper, paperCodes } from "#paper-tracking";
 import { exchangeOpen } from "./trading-calendar";
 import { tradingClock } from "#desk/trading-schedule";
 import { actionCue, marketOpen } from "../../shared/action-cue";
@@ -15,6 +16,34 @@ import { market, fresh, continuous } from "./market";
 import { capitalSplit, ledgerView, buyCapacity } from "../../shared/ledger";
 import { shDay, type Quote, type Book } from "../../shared/types";
 
+function snapshotMarks(quotes: Quote[], maxAge: number) {
+  const now = Date.now();
+  return Object.fromEntries(
+    quotes
+      .filter(
+        (q) =>
+          !q.warnings.length &&
+          q.price > 0 &&
+          now >= Date.parse(q.at) &&
+          now - Date.parse(q.at) <= maxAge,
+      )
+      .map((q) => [q.code, q.price]),
+  );
+}
+function quoteEvidence(q: Quote) {
+  return {
+    provider: q.barSource || "Tushare",
+    lastBar: q.bars.at(-1),
+    basis: q.basis,
+    ma20: q.ma,
+    atr14: q.atr,
+    relative: q.relative,
+    rvol: q.rvol,
+    industry: q.industry,
+    dailyAmount: q.dailyAmount,
+    news: q.news,
+  };
+}
 function assessment(q: Quote, b: Book) {
   const p = ledgerView(b.ledger, settledDay()).positions.find(
     (x) => x.code === q.code,
@@ -67,6 +96,7 @@ export class Monitor {
   private screening = false;
   private next = 0;
   private polling = false;
+  private pricingPaper = false;
   private calendarPending = false;
   private replayed = false;
   lastGoodPoll = 0;
@@ -202,7 +232,9 @@ export class Monitor {
         ...(s.autoPool && s.feed !== "akshare" ? s.universe : []),
       ]),
     ];
-    if (!codes.length) {
+    const tracked = s.feed === "demo" ? [] : paperCodes();
+    const extra = tracked.filter((code) => !codes.includes(code));
+    if (!codes.length && !extra.length) {
       this.message = "请先添加股票或开启自动选股";
       return;
     }
@@ -211,10 +243,24 @@ export class Monitor {
     this.next =
       Date.now() + (research ? (clock.session ? 60 : 15) : s.interval) * 1000;
     try {
-      const received = research
-        ? await akshareQuotes(codes)
-        : await market(codes, s, get("token") || "");
+      const fetchQuotes = (list: string[]) =>
+        research ? akshareQuotes(list) : market(list, s, get("token") || "");
+      const feed = s.feed;
+      if (extra.length && feed !== "demo" && !this.pricingPaper) {
+        this.pricingPaper = true;
+        void fetchQuotes(extra)
+          .then((q) => {
+            if (epoch === this.epoch) observePaper(q, feed);
+          })
+          .catch(() => {})
+          .finally(() => {
+            this.pricingPaper = false;
+          });
+      }
+      if (!codes.length) return;
+      const received = await fetchQuotes(codes);
       if (epoch !== this.epoch) return;
+      if (s.feed !== "demo") observePaper(received, s.feed);
       this.quotes = received;
       this.lastPoll = new Date().toISOString();
       if (
@@ -265,16 +311,37 @@ export class Monitor {
                         ?.available || 0,
                     ).find((x) => x.reached)?.target
                   : q.holdingStops?.[0];
-            enqueueTradeAlert({
-              side: cue.side,
-              code: q.code,
-              price,
-              qty: cue.qty,
-              at: q.at,
-              current: q.price,
-              line,
-              expires: Date.parse(q.at) + 360000,
-            });
+            enqueueTradeAlert(
+              {
+                side: cue.side,
+                code: q.code,
+                price,
+                qty: cue.qty,
+                at: q.at,
+                current: q.price,
+                line,
+                expires: Date.parse(q.at) + 360000,
+              },
+              {
+                name: q.name,
+                source: view.plan?.analyst ?? "持仓保护规则",
+                feed: "akshare",
+                reason: cue.text,
+                range: cue.range ?? null,
+                quote: quoteEvidence(q),
+                review: {
+                  generated: view.plan?.generated,
+                  market: view.plan?.marketTrend,
+                  stock: [
+                    ...(view.plan?.buys ?? []),
+                    ...(view.plan?.holdings ?? []),
+                  ].find((x) => x.code === q.code),
+                  pool: view.plan?.poolReviews?.find((x) => x.code === q.code),
+                },
+                account,
+                marks: snapshotMarks(view.quotes, 360000),
+              },
+            );
           }
         }
         this.message = continuous()
@@ -511,24 +578,46 @@ export class Monitor {
             qty > 0 &&
             (ch.action === "buy" || ch.action === "sell")
           ) {
-            enqueueTradeAlert({
-              side: ch.action === "buy" ? "买入" : "卖出",
-              code: q.code,
-              price: low.toFixed(2) + "–" + high.toFixed(2) + " 元",
-              qty,
-              at: q.at,
-              current: q.price,
-              line:
-                q.atr != null
-                  ? Number(
-                      (
-                        (ch.action === "buy" ? high : Number(pos?.cost || 0)) -
-                        2 * q.atr
-                      ).toFixed(2),
-                    )
-                  : null,
-              expires,
-            });
+            enqueueTradeAlert(
+              {
+                side: ch.action === "buy" ? "买入" : "卖出",
+                code: q.code,
+                price: low.toFixed(2) + "–" + high.toFixed(2) + " 元",
+                qty,
+                at: q.at,
+                current: q.price,
+                line:
+                  q.atr != null
+                    ? Number(
+                        (
+                          (ch.action === "buy"
+                            ? high
+                            : Number(pos?.cost || 0)) -
+                          2 * q.atr
+                        ).toFixed(2),
+                      )
+                    : null,
+                expires,
+              },
+              {
+                name: q.name,
+                source: origin,
+                feed: "live",
+                reason: a.reason,
+                range: { low, high },
+                quote: quoteEvidence(q),
+                review: {
+                  decision: ch,
+                  inputQuote: {
+                    at: original.q.at,
+                    price: original.q.price,
+                    ...quoteEvidence(original.q),
+                  },
+                },
+                account,
+                marks: snapshotMarks(this.quotes, 60000),
+              },
+            );
           }
         }
       });

@@ -69,6 +69,7 @@ async function payload(data) {
 try {
   await start();
   assert.equal((await fetch(url + "/api/state")).status, 401);
+  assert.equal((await fetch(url + "/api/paper")).status, 401);
   const invalid = { user: "tester", password: "test-only-123" };
   await post("login", { ...invalid, register: true }, false);
   await post("login", invalid, false);
@@ -87,6 +88,11 @@ try {
   };
   await post("login", invalid, false);
   await post("login", creds);
+  const paper = await (
+    await fetch(url + "/api/paper", { headers: { Cookie: cookie } })
+  ).json();
+  assert.equal(paper.total, 0);
+  assert.equal(paper.values, null);
   await post(
     "account",
     await payload({
