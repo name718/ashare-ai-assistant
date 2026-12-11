@@ -1,0 +1,39 @@
+README.md
+  s_aa9d8d87663d9f::t_8003159f2141ef 119-126
+app/app.vue
+  s_aa9d8d87663d9f::t_363a4eb99b1c35 678
+app/components/PaperReport.vue
+  s_aa9d8d87663d9f::t_d9591dcb5bd66a 1-124
+package.json
+  s_aa9d8d87663d9f::t_b744d2c7e32688 7
+server/api/[action].ts
+  s_aa9d8d87663d9f::t_bb968482ac4a22 1,177-187
+server/utils/dichat.ts
+  s_aa9d8d87663d9f::t_49148567222424 1-5,122-134,142-143,176,189,224-251,262-265,277-282
+server/utils/engine.ts
+  s_aa9d8d87663d9f::t_8ee7c523774567 1,19-46,99,235-237,246-261,263,314-344,581-620
+server/utils/paper-tracking.ts
+  s_aa9d8d87663d9f::t_a75c57b96482d4 1-325
+shared/action-cue.ts
+  s_aa9d8d87663d9f::t_ed4147d78daad8 35,103,172
+tests/integration.mjs
+  s_aa9d8d87663d9f::t_c99e22b8eb1c98 72,91-95
+tests/paper-tracking.test.ts
+  s_aa9d8d87663d9f::t_5c2f7c13fd9bba 1-144
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8-2612100003.100",
+  "base_commit_sha": "eb1c2663ff514451e6f43e1aefb8368de77d6e8c",
+  "prompts": {},
+  "sessions": {
+    "s_aa9d8d87663d9f": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a259f1-811d-73f1-9e9a-4a0778c45e63",
+        "model": "gpt-6.2-astra"
+      },
+      "human_author": "majuntao <majuntao_v@didiglobal.com>"
+    }
+  }
+}
