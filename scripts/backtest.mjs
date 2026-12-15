@@ -28,7 +28,7 @@ const DEFAULT_CODES = [
 
 function parseArgs(argv) {
   let days = 730;
-  let capital = 100000;
+  let capital = 10000;
   let codes = DEFAULT_CODES;
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -140,15 +140,14 @@ console.log(
 console.log(
   "| 策略参数 | 总收益 | 超额收益 | 最大回撤 | 已平笔数 | 胜率 | 盈亏比 | 最长连亏 | 总费用 |",
 );
-console.log(
-  "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
-);
+console.log("| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |");
 for (const { label, r } of rows) {
-  const pct = (v) => (v == null ? "—" : (v > 0 ? "+" : "") + v.toFixed(2) + "%");
+  const pct = (v) =>
+    v == null ? "—" : (v > 0 ? "+" : "") + v.toFixed(2) + "%";
   console.log(
     `| ${label} | ${pct(r.totalReturnPct)} | ${pct(r.excessReturnPct)} | ${r.maxDrawdownPct.toFixed(2)}% | ${r.closedTrades} | ${r.winRatePct == null ? "—" : r.winRatePct.toFixed(1) + "%"} | ${r.profitLossRatio == null ? "—" : r.profitLossRatio.toFixed(2)} | ${r.maxConsecutiveLosses} 笔 | ¥${r.totalFees.toFixed(0)} |`,
   );
 }
 console.log(
-  "\n注：日线回测基于前复权日线与保守区间中位成交假设，包含双边佣金、过户费与卖出印花税，严格执行 T+1 与跳空低开滑点；仅供参考，不构成收益承诺。",
+  "\n日线模拟按开盘价或当日可达区间的中点成交，扣除双边费用，考虑 T+1 与跳空。盘中五分钟确认、个性化风险限额和 AI 复核未纳入，固定股票样本存在幸存者偏差。",
 );

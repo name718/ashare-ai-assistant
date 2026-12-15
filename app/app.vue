@@ -1,5 +1,7 @@
 <script setup lang="ts">
-import { actionCue } from "../shared/action-cue";
+import { analysisProfile, profileName } from "../shared/codex";
+import { deskOverview } from "../shared/desk-overview";
+import { tradeSignalExpiry } from "../shared/trading-schedule";
 import { referenceBand } from "../shared/daily-plan";
 import {
   ElAlert,
@@ -37,11 +39,10 @@ import {
   Search,
 } from "@element-plus/icons-vue";
 const menuIcons = [DataAnalysis, Collection, Wallet, Tickets, Setting];
-import { researchSignals } from "../shared/akshare";
 import type { Idea } from "../shared/types";
-import { catalog, shDay } from "../shared/types";
+import { catalog } from "../shared/types";
 import { fmt, stamp, useDesk } from "./composables/useDesk";
-const { state, notice, busy, refresh, send } = useDesk();
+const { state, connected, now, notice, busy, refresh, send } = useDesk();
 const tabs = ["交易台", "股票池", "我的账户", "操盘记录", "系统设置"] as const;
 const tab = ref<string>("交易台"),
   session = ref({ authenticated: false }),
@@ -55,6 +56,9 @@ const user = ref(""),
 const recordTabs = [
   "全部",
   "提醒成绩单",
+  "选股跟踪",
+  "策略对照",
+  "通知记录",
   "实盘成交",
   "建议与到价",
   "变更历史",
@@ -76,6 +80,9 @@ function openStock(code: string) {
 const detailName = computed(
   () =>
     state.value?.book.pool.find((p) => p.code === detailCode.value)?.name ||
+    state.value?.monitor.poolRefreshFeedback?.potential?.find(
+      (p) => p.code === detailCode.value,
+    )?.name ||
     catalog[detailCode.value] ||
     detailCode.value,
 );
@@ -94,8 +101,12 @@ watch(
     if (!next || !prev) return;
     for (const a of next.filter(
       (a) =>
+        state.value?.book.settings.feed === "akshare" &&
+        state.value.monitor.running &&
         !prev.some((b) => b.id === a.id) &&
-        shDay(Date.parse(a.time)) === shDay(),
+        Date.parse(a.time) <= Date.now() &&
+        tradeSignalExpiry(Date.parse(a.time), Date.parse(a.time) + 360000) >
+          Date.now(),
     )) {
       ElNotification({
         title: "个股到价提醒",
@@ -106,12 +117,37 @@ watch(
     }
   },
 );
-const quote = computed(
-  () =>
-    state.value?.monitor.quotes.find((q) => q.code === selected.value) ||
-    state.value?.monitor.quotes[0],
+const quote = computed(() =>
+  selected.value
+    ? state.value?.monitor.quotes.find((q) => q.code === selected.value)
+    : state.value?.monitor.quotes[0],
 );
-const todayCue = computed(() => (state.value ? actionCue(state.value) : null));
+const calendarPending = computed(
+  () =>
+    state.value?.book.settings.feed === "akshare" &&
+    state.value?.monitor.running &&
+    state.value?.notifications?.calendar === "unknown",
+);
+const overview = computed(() =>
+  state.value?.book.settings.feed === "akshare"
+    ? deskOverview(state.value, connected.value, now.value)
+    : null,
+);
+const signalTime = new Intl.DateTimeFormat("zh-CN", {
+  timeZone: "Asia/Shanghai",
+  hour: "2-digit",
+  minute: "2-digit",
+  hourCycle: "h23",
+});
+const activeCount = computed(() => {
+  const desk = state.value;
+  if (!desk || !connected.value || !desk.monitor.running) return "—";
+  if (overview.value)
+    return overview.value.countKnown ? overview.value.signals.length : "—";
+  return desk.book.ideas.filter(
+    (idea) => idea.status === "有效" && idea.until > now.value,
+  ).length;
+});
 const chartPlan = computed(() =>
   state.value?.monitor.plan?.buys.find((p) => p.code === quote.value?.code),
 );
@@ -169,9 +205,6 @@ const watchRows = computed(() =>
     };
   }),
 );
-const researchCount = computed(
-  () => researchSignals(quote.value?.bars || []).length,
-);
 const records = computed(() =>
   [...(state.value?.book.ideas || [])]
     .reverse()
@@ -189,7 +222,9 @@ async function sync() {
     session.value = await $fetch<{ authenticated: boolean }>("/api/session");
     if (session.value.authenticated) await refresh();
     else state.value = null;
+    if (notice.value === "无法连接本地服务") notice.value = "";
   } catch {
+    connected.value = false;
     notice.value = "无法连接本地服务";
   } finally {
     ready.value = true;
@@ -199,6 +234,7 @@ onMounted(async () => {
   await sync();
   let loading = false;
   timer = setInterval(async () => {
+    now.value = Date.now();
     if (loading || busy.value || !session.value.authenticated) return;
     loading = true;
     try {
@@ -352,13 +388,22 @@ function describe(i: Idea) {
             <div class="aside-status-row">
               <span
                 class="pulse-dot"
-                :class="{ 'is-live': state.monitor.running }"
+                :class="{
+                  'is-live':
+                    connected && state.monitor.running && !calendarPending,
+                }"
               />
               <span>{{
-                state.monitor.running ? "后台盯盘中" : "监控已暂停"
+                !connected
+                  ? "服务未连接"
+                  : state.monitor.running
+                    ? calendarPending
+                      ? "交易日历待核对"
+                      : "后台盯盘中"
+                    : "监控已暂停"
               }}</span>
             </div>
-            <small>{{ state.monitor.message }}</small>
+            <small v-if="connected">{{ state.monitor.message }}</small>
           </div>
           <ElButton class="exit" text :icon="SwitchButton" @click="logout"
             >退出登录</ElButton
@@ -374,8 +419,22 @@ function describe(i: Idea) {
             <ElTag
               round
               size="small"
-              :type="state.monitor.running ? 'success' : 'info'"
-              >{{ state.monitor.running ? "监控运行中" : "已暂停" }}</ElTag
+              :type="
+                calendarPending
+                  ? 'warning'
+                  : connected && state.monitor.running
+                    ? 'success'
+                    : 'info'
+              "
+              >{{
+                !connected
+                  ? "服务未连接"
+                  : state.monitor.running
+                    ? calendarPending
+                      ? "交易日历待核对"
+                      : "监控运行中"
+                    : "已暂停"
+              }}</ElTag
             >
             <ElTag
               round
@@ -413,6 +472,16 @@ function describe(i: Idea) {
           </div>
           <div v-if="tab === '交易台'" class="page-actions">
             <ElButton
+              v-if="state.codex && state.book.settings.analyst === 'codex'"
+              text
+              class="model-link"
+              title="打开模型设置"
+              @click="go('系统设置')"
+              >{{
+                profileName(analysisProfile(state.codex.config, now))
+              }}</ElButton
+            >
+            <ElButton
               :icon="state.monitor.running ? VideoPause : VideoPlay"
               :type="state.monitor.running ? 'default' : 'primary'"
               :disabled="busy"
@@ -423,43 +492,75 @@ function describe(i: Idea) {
           </div>
         </div>
         <section
-          v-if="
-            tab === '交易台' &&
-            state.book.settings.feed === 'akshare' &&
-            todayCue
-          "
+          v-if="tab === '交易台' && overview"
           class="today-cue"
           :class="{
-            'is-paused': !state.monitor.running,
-            'is-sell': todayCue.ready && todayCue.side === '卖出',
-            'is-ready': todayCue.ready && todayCue.side === '买入',
+            'is-paused': !state.monitor.running || !connected,
+            'is-sell': overview.signals[0]?.side === '卖出',
+            'is-ready': overview.signals[0]?.side === '买入',
           }"
-          aria-live="polite"
+          aria-labelledby="action-heading"
         >
-          <div class="today-cue-body">
-            <small>{{
-              todayCue.ready
-                ? "立即核对 · " + todayCue.side + "信号已确认"
-                : "今日行动结论"
-            }}</small
-            ><strong>{{ todayCue.text }}</strong>
+          <div class="today-cue-body" aria-live="polite">
+            <h2 id="action-heading">
+              {{
+                overview.signals.length
+                  ? "现在有信号，先核对券商行情"
+                  : "现在要做什么"
+              }}
+            </h2>
+            <p v-if="overview.status">{{ overview.status }}</p>
           </div>
           <ElButton
-            v-if="todayCue.code"
-            type="primary"
-            size="small"
-            plain
-            @click="openStock(todayCue.code)"
-            >查看下单参考 ›</ElButton
-          >
-          <ElButton
-            v-else-if="!state.monitor.running"
+            v-if="connected && !state.monitor.running"
             type="primary"
             size="small"
             :disabled="busy"
             @click="send('start')"
             >开启监控</ElButton
           >
+          <div
+            v-for="s in overview.signals"
+            :key="s.code"
+            class="current-signal"
+          >
+            <div>
+              <strong>{{ s.text }}</strong>
+              <small
+                >{{ s.code }} · {{ signalTime.format(s.at) }} 收线 ¥{{
+                  fmt(s.close)
+                }}
+                · 到 {{ signalTime.format(s.expires) }} 过期</small
+              >
+            </div>
+            <ElButton
+              plain
+              type="primary"
+              size="small"
+              @click="openStock(s.code)"
+              >查看{{ s.side }}条件</ElButton
+            >
+          </div>
+          <ElButton
+            v-if="
+              connected &&
+              state.monitor.running &&
+              !state.account.positions.length &&
+              !state.book.pool.length &&
+              !state.monitor.plan?.buys.length
+            "
+            plain
+            size="small"
+            @click="go('股票池')"
+            >去股票池</ElButton
+          >
+          <TodayHoldings
+            @stock="openStock"
+            @history="
+              go('操盘记录');
+              recordTab = '通知记录';
+            "
+          />
         </section>
         <ElAlert
           v-if="notice"
@@ -467,21 +568,6 @@ function describe(i: Idea) {
           show-icon
           type="info"
           @close="notice = ''"
-        />
-        <ElAlert
-          v-if="
-            state.alerts[0] &&
-            shDay(Date.parse(state.alerts[0].time)) === shDay()
-          "
-          :title="
-            '到价记录 · ' +
-            stamp(state.alerts[0].time) +
-            ' · ' +
-            alertText(state.alerts[0])
-          "
-          type="warning"
-          show-icon
-          :closable="false"
         />
         <template v-if="tab === '交易台'"
           ><div class="metrics">
@@ -508,24 +594,26 @@ function describe(i: Idea) {
                 ><ElIcon><Bell /></ElIcon></span
               ><small>{{
                 state.book.settings.feed === "akshare"
-                  ? "所选股票研究提醒"
+                  ? "当前有效买卖信号"
                   : "有效提醒"
               }}</small
-              ><strong
-                >{{
-                  state.book.settings.feed === "akshare"
-                    ? researchCount
-                    : state.book.ideas.filter((i) => i.status === "有效").length
-                }}
-                <em>条</em></strong
-              >
+              ><strong>{{ activeCount }} <em>条</em></strong>
             </article>
           </div>
           <div
             v-if="state.book.settings.feed === 'akshare'"
             class="desk-primary"
           >
-            <TradePlan @go="go" @stock="openStock" />
+            <TradePlan
+              @go="go"
+              @stock="openStock"
+              @report="
+                (name) => {
+                  go('操盘记录');
+                  recordTab = name;
+                }
+              "
+            />
             <PerformancePanel />
           </div>
           <PerformancePanel v-else />
@@ -534,8 +622,8 @@ function describe(i: Idea) {
               <header>
                 <h2>盘中走势</h2>
                 <ElSelect
-                  v-if="quote"
-                  :model-value="quote.code"
+                  v-if="state.monitor.quotes.length"
+                  :model-value="selected || quote?.code"
                   @update:model-value="selected = $event"
                   aria-label="切换图表股票"
                   style="width: 190px"
@@ -607,7 +695,11 @@ function describe(i: Idea) {
                 ></span>
                 <h3>
                   {{
-                    state.book.ledger.length ? "等待行情" : "从你的实际持仓开始"
+                    selected
+                      ? selected + " 行情待更新"
+                      : state.book.ledger.length
+                        ? "等待行情"
+                        : "从你的实际持仓开始"
                   }}
                 </h3>
                 <p>
@@ -686,7 +778,6 @@ function describe(i: Idea) {
             v-if="state.book.settings.feed === 'akshare'"
             :quote="quote"
             :running="state.monitor.running"
-            :message="state.monitor.message"
           />
           <section v-else class="card">
             <header>
@@ -758,7 +849,16 @@ function describe(i: Idea) {
             }}
           </p></template
         >
-        <PoolPanel v-if="tab === '股票池'" @stock="openStock" /><AccountPanel
+        <PoolPanel
+          v-if="tab === '股票池'"
+          @stock="openStock"
+          @report="
+            (name) => {
+              go('操盘记录');
+              recordTab = name;
+            }
+          "
+        /><AccountPanel
           v-if="tab === '我的账户'"
           :key="linked?.id || 'manual'"
           :idea="linked"
@@ -787,9 +887,13 @@ function describe(i: Idea) {
               class="filter"
               v-model="filter"
               placeholder="按股票代码筛选"
+              v-if="!['通知记录', '选股跟踪', '策略对照'].includes(recordTab)"
               aria-label="筛选记录"
             />
           </div>
+          <DeliveryPanel v-if="recordTab === '通知记录'" />
+          <StrategyLab v-if="recordTab === '策略对照'" />
+          <PickReport v-if="recordTab === '选股跟踪'" />
           <PaperReport
             v-if="recordTab === '全部' || recordTab === '提醒成绩单'"
           />
@@ -858,9 +962,19 @@ function describe(i: Idea) {
                 <ElTag
                   size="small"
                   round
-                  :type="e.void ? 'info' : e.fill.idea ? 'primary' : 'warning'"
+                  :type="
+                    e.void
+                      ? 'info'
+                      : e.fill.idea || e.fill.alertId
+                        ? 'primary'
+                        : 'warning'
+                  "
                   >{{
-                    e.void ? "已撤销" : e.fill.idea ? "关联建议" : "自主交易"
+                    e.void
+                      ? "已撤销"
+                      : e.fill.idea || e.fill.alertId
+                        ? "关联建议"
+                        : "自主交易"
                   }}</ElTag
                 >
               </div>

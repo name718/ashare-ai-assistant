@@ -12,6 +12,19 @@ export function tradingClock(now = Date.now()) {
         : null;
   return { day, minute, weekday, session };
 }
+export function marketOpen(now: number) {
+  const { weekday, session } = tradingClock(now);
+  return weekday > 0 && weekday < 6 && session !== null;
+}
+/** 交易提醒只在产生行情的盯盘时段内有效。 */
+export function tradeSignalExpiry(at: number, expires: number) {
+  if (!Number.isFinite(at) || !Number.isFinite(expires) || expires <= at)
+    return 0;
+  const { day, weekday, session } = tradingClock(at);
+  if (!session || weekday === 0 || weekday === 6) return 0;
+  const close = session === "上午" ? "11:30" : "14:55";
+  return Math.min(expires, Date.parse(day + "T" + close + ":00+08:00"));
+}
 export type ReportKind = "morning" | "close" | "week";
 export function dueReports(
   now: number,

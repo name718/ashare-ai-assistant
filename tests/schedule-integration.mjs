@@ -137,9 +137,17 @@ try {
   await waitFor(2);
   assert.match(captured()[1], /盘后小结/);
   assert.match(captured()[1], /账户总资产 已隐藏/);
+  assert.match(captured()[1], /收盘复盘 · 未登记成交/);
+  const coach = JSON.parse(
+    db.prepare("SELECT v FROM kv WHERE k='dailyCoach'").get().v,
+  );
+  assert.equal(coach.day, "2026-12-11");
+  assert.equal(coach.source, "本地规则");
+  assert.ok(captured()[1].includes(coach.tip));
   setTime("2026-12-11T15:30");
   await waitFor(3);
   assert.match(captured()[2], /周度复盘/);
+  assert.match(captured()[2], /本周执行 · 未登记成交/);
   setTime("2026-12-14T09:05");
   await delay(6000);
   assert.equal(captured().length, 3);

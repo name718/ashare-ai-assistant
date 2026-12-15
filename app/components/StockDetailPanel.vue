@@ -14,12 +14,27 @@ import {
   estimatedDebit,
   simpleAmount,
 } from "../../shared/ledger";
+import { detectFormation } from "#desk/strategy-lab";
+import { riskAdjustedShares } from "../../shared/stock-risk";
+import { estimateSellBreakEven } from "../../shared/trade-fees";
 import type { StockDetail } from "../../server/utils/stock-detail";
 import { fmt, stamp, useDesk } from "../composables/useDesk";
-import { actionCue, holdingDiscipline } from "../../shared/action-cue";
-import { shDay } from "../../shared/types";
+import { tradingClock } from "../../shared/trading-schedule";
 const props = defineProps<{ code: string }>();
-const { state, send, busy, notice } = useDesk();
+const { state, send, busy, notice, connected, now } = useDesk();
+const formation = computed(() =>
+  data.value && state.value?.monitor.running && connected.value
+    ? detectFormation(data.value.quote, now.value)
+    : undefined,
+);
+const position = computed(() =>
+  state.value?.account.positions.find((p) => p.code === props.code),
+);
+const breakEven = computed(() =>
+  position.value
+    ? estimateSellBreakEven(position.value.cost, position.value.shares)
+    : null,
+);
 const data = ref<StockDetail>(),
   error = ref(""),
   side = ref<"buy" | "sell" | null>(null);
@@ -78,8 +93,13 @@ function showBudget() {
 }
 const validAmount = computed(() => /^\d{1,10}(\.\d{1,2})?$/.test(trial.value));
 const preview = computed(() =>
-  validAmount.value && data.value?.band
-    ? affordableShares(trial.value, data.value.band.high)
+  validAmount.value && data.value?.band && state.value
+    ? riskAdjustedShares(
+        affordableShares(trial.value, data.value.band.high),
+        data.value.band.high,
+        data.value.stop,
+        { ...state.value.book.settings, budgetMode: "simple" },
+      )
     : null,
 );
 async function saveBudget() {
@@ -95,79 +115,54 @@ const signed = (n: number) => (n > 0 ? "+" : "") + n.toFixed(2) + "%";
 const quoteState = computed(() => {
   const q = data.value;
   if (!q) return "";
-  if (error.value || q.warnings.length) return "行情更新异常 · 仅供回看";
-  const now = Date.now(),
-    local = new Date(now + 8 * 3600000);
-  const minute = local.getUTCHours() * 60 + local.getUTCMinutes();
+  if (!connected.value || error.value || q.warnings.length)
+    return "行情更新异常 · 仅供回看";
+  const { session, weekday } = tradingClock(now.value);
   if (
-    local.getUTCDay() % 6 === 0 ||
-    !((minute >= 570 && minute < 690) || (minute >= 780 && minute < 900))
+    !session ||
+    weekday === 0 ||
+    weekday === 6 ||
+    state.value?.notifications?.calendar === "closed"
   )
     return "休市回看";
-  const age = now - Date.parse(q.at);
-  return age < 0 || age > 360000
+  if (state.value?.notifications?.calendar === "unknown")
+    return "交易日历待核对";
+  const age = now.value - Date.parse(q.at);
+  return age < 0 || age >= 360000
     ? "暂无有效收线 · 仅供回看"
     : "盘中 5 分钟收线";
 });
-const slip = computed<ReturnType<typeof actionCue>>(() => {
-  const desk = state.value,
-    d = data.value;
-  if (!desk || !d || d.code !== props.code || error.value || d.warnings.length)
-    return { text: "等待有效行情。" } as ReturnType<typeof actionCue>;
-  const monitorQuote = desk.monitor.quotes.find((q) => q.code === props.code);
-  const snapshot =
-    monitorQuote && monitorQuote.at > d.at ? monitorQuote : d.quote;
-  const cue = actionCue(
-    {
-      ...desk,
-      monitor: {
-        ...desk.monitor,
-        quotes: [
-          ...desk.monitor.quotes.filter((q) => q.code !== props.code),
-          snapshot,
-        ],
-      },
-    },
-    props.code,
+const plannedBand = computed(() => {
+  const d = data.value;
+  const plan = state.value?.monitor.plan?.buys.find(
+    (p) => p.code === props.code,
   );
   if (
-    !cue.side &&
-    desk.monitor.running &&
-    d.position &&
-    !snapshot.warnings.length &&
-    snapshot.indicatorDay &&
-    quoteState.value !== "暂无有效收线 · 仅供回看"
-  ) {
-    const stop = snapshot.holdingStops?.[0];
-    const qty = d.exits
-      .filter((x) => x.nextLine === stop)
-      .reduce((n, x) => n + x.tradable, 0);
-    if (stop && qty > 0)
-      return {
-        code: props.code,
-        side: "卖出",
-        ready: false,
-        qty,
-        price: "触及 " + fmt(stop) + " 元后核价",
-        text: "保护线预案，等待有效收线。",
-      };
-  }
-  if (
-    cue.side === "买入" &&
-    (d.buyRestriction || d.used || !d.qty || cue.qty! > d.qty)
+    !plan ||
+    !d?.basis ||
+    d.buyRestriction ||
+    !d.qty ||
+    plan.basis.day !== d.basis.day ||
+    plan.basis.high !== d.basis.high ||
+    plan.basis.low !== d.basis.low ||
+    plan.basis.close !== d.basis.close
   )
-    return { text: d.buyRestriction || "请重新核对买入数量。" };
-  return cue;
+    return null;
+  return d.band;
 });
 const ruler = computed(() => {
   const d = data.value;
   if (!d) return null;
-  const activeStop =
-    d.exits.find((x) => x.nextLine != null)?.nextLine ?? d.stop;
-  if (activeStop == null && !d.band) return null;
+  const band = plannedBand.value;
+  const activeStop = d.position
+    ? d.quote.protectionLevels?.[0]?.price
+    : band
+      ? d.stop
+      : null;
+  if (activeStop == null && !band) return null;
   const pts = [d.price];
   if (activeStop != null) pts.push(activeStop);
-  if (d.band) pts.push(d.band.low, d.band.high);
+  if (band) pts.push(band.low, band.high);
   const rawMin = Math.min(...pts),
     rawMax = Math.max(...pts);
   const span = Math.max(0.02, rawMax - rawMin);
@@ -179,8 +174,8 @@ const ruler = computed(() => {
     stop: activeStop,
     stopPct: activeStop != null ? pos(activeStop) : null,
     pricePct: pos(d.price),
-    bandLeft: d.band ? pos(d.band.low) : null,
-    bandWidth: d.band ? Math.max(3, pos(d.band.high) - pos(d.band.low)) : null,
+    bandLeft: band ? pos(band.low) : null,
+    bandWidth: band ? Math.max(3, pos(band.high) - pos(band.low)) : null,
   };
 });
 const verdictTone = computed(() => {
@@ -196,12 +191,65 @@ async function copyCode() {
     copyMessage.value = "请手动复制";
   }
 }
-const todaySession = computed(
-  () => data.value?.day === shDay() && data.value?.basis?.day !== shDay(),
-);
 </script>
 <template>
   <div class="stock-detail">
+    <section class="order-slip">
+      <TodayTradeLines
+        :code="code"
+        :detail-quote="error ? undefined : data?.quote"
+        show-time
+      />
+      <div v-if="position && breakEven !== null" class="break-even">
+        <div>
+          <b>卖出保本价</b>
+          <strong>¥{{ fmt(breakEven) }} / 股</strong>
+        </div>
+        <small
+          >按 {{ position.shares }} 股一次卖完估算，含卖出税费。<template
+            v-if="position.available < position.shares"
+            >当前可卖 {{ position.available }} 股。</template
+          ></small
+        >
+        <small>上涨时没有固定止盈价，系统按移动保护线跟踪。</small>
+      </div>
+      <div class="slip-actions">
+        <ElButton size="small" @click="copyCode">{{
+          copyMessage || "复制代码 " + code
+        }}</ElButton>
+        <ElButton type="primary" size="small" @click="side = 'buy'"
+          >登记买入成交</ElButton
+        >
+        <ElButton v-if="position" size="small" @click="side = 'sell'"
+          >登记卖出成交</ElButton
+        >
+        <ElButton
+          v-if="state && !state.monitor.running"
+          size="small"
+          :disabled="busy"
+          @click="send('start')"
+          >开启提醒</ElButton
+        >
+        <ElButton
+          v-if="data && state?.book.settings.budgetMode !== 'auto'"
+          link
+          size="small"
+          type="primary"
+          @click="editingBudget ? (editingBudget = false) : showBudget()"
+          >{{ editingBudget ? "收起试算" : "试算金额" }}</ElButton
+        >
+      </div>
+    </section>
+    <AccountPanel
+      v-if="side"
+      :key="side"
+      :stock="code"
+      :side="side"
+      @done="
+        side = null;
+        refresh();
+      "
+    />
     <ElAlert
       v-if="error || notice"
       :title="error || notice"
@@ -241,95 +289,10 @@ const todaySession = computed(
         >
       </div>
 
-      <section
-        class="order-slip"
-        :class="{
-          'is-ready': slip.ready,
-          'is-sell': slip.side === '卖出',
-        }"
-      >
-        <header>
-          <div class="slip-title">
-            <b>券商下单速抄</b>
-            <ElTag
-              size="small"
-              round
-              :type="
-                slip.ready
-                  ? slip.side === '卖出'
-                    ? 'danger'
-                    : 'warning'
-                  : 'info'
-              "
-              >{{
-                slip.ready
-                  ? "收线已确认"
-                  : slip.side
-                    ? "条件预案 · 等待触发"
-                    : "暂时观察"
-              }}</ElTag
-            >
-          </div>
-          <ElButton
-            v-if="state?.book.settings.budgetMode !== 'auto'"
-            link
-            size="small"
-            type="primary"
-            @click="editingBudget ? (editingBudget = false) : showBudget()"
-            >{{ editingBudget ? "收起试算" : "试算金额" }}</ElButton
-          >
-        </header>
-        <div class="slip-fields">
-          <div class="slip-cell">
-            <small>方向</small>
-            <b
-              :class="
-                slip.side === '买入'
-                  ? 'c-buy'
-                  : slip.side === '卖出'
-                    ? 'c-sell'
-                    : ''
-              "
-              >{{ slip.side || "等待" }}</b
-            >
-          </div>
-          <div class="slip-cell">
-            <small>证券代码</small>
-            <div class="code-copy">
-              <b>{{ code }}</b>
-              <ElButton link size="small" type="primary" @click="copyCode">{{
-                copyMessage || "复制"
-              }}</ElButton>
-            </div>
-          </div>
-          <div class="slip-cell">
-            <small>参考委托价</small>
-            <b>{{ slip.price || "—" }}</b>
-          </div>
-          <div class="slip-cell">
-            <small>参考股数</small>
-            <b>{{ slip.qty ? slip.qty + " 股" : "—" }}</b>
-          </div>
-        </div>
-        <small v-if="!slip.side" class="slip-note">{{ slip.text }}</small>
-        <div class="slip-actions">
-          <ElButton type="primary" size="small" @click="side = 'buy'"
-            >登记买入成交</ElButton
-          >
-          <ElButton v-if="data.position" size="small" @click="side = 'sell'"
-            >登记卖出成交</ElButton
-          >
-          <ElButton
-            v-if="!state!.monitor.running"
-            size="small"
-            :disabled="busy"
-            @click="send('start')"
-            >开启提醒</ElButton
-          >
-          <small v-else class="monitor-on">● 提醒已开启</small>
-        </div>
-      </section>
-
+      <p v-if="data.quote.barSource" class="note">
+        5 分钟收线 · {{ data.quote.barSource }} · {{ stamp(data.at) }}
+        <template v-if="formation"> · {{ formation }}形态（仅供研究）</template>
+      </p>
       <div v-if="editingBudget" class="panel-box">
         <label
           >每次最多花（元）<ElInput
@@ -338,14 +301,16 @@ const todaySession = computed(
             maxlength="13"
         /></label>
         <p v-if="preview !== null && data.band">
-          按预算 <b>{{ preview }} 股</b> · 约 ¥{{
+          按观察区间试算 <b>{{ preview }} 股</b> · 约 ¥{{
             fmt(estimatedDebit(preview, data.band.high).toNumber())
           }}（含预估费用）
         </p>
         <p v-else>
           {{ validAmount ? "等待参考买价" : "请输入金额，最多两位小数" }}
         </p>
-        <small>简易模式只用这一个上限；实际可买股数还受可用现金限制。</small>
+        <small
+          >简易模式按输入金额和自定风险额度试算。实际股数还要核对现金和复核结论。</small
+        >
         <ElButton
           type="primary"
           size="small"
@@ -355,21 +320,30 @@ const todaySession = computed(
         >
       </div>
 
-      <AccountPanel
-        v-if="side"
-        :key="side"
-        :stock="code"
-        :side="side"
-        @done="
-          side = null;
-          refresh();
+      <p v-if="data.shortfall" class="gate-banner">
+        按参考上沿买一手含费约 ¥{{ fmt(data.shortfall.required) }}，{{
+          data.shortfall.reason
+        }}还差 ¥{{ fmt(data.shortfall.difference) }}。仅作资金试算。
+      </p>
+      <p
+        v-else-if="
+          !data.used &&
+          data.fundedQty &&
+          data.qty != null &&
+          data.qty < data.fundedQty
         "
-      />
-
+        class="gate-banner"
+      >
+        按资金可买 {{ data.fundedQty }} 股，单笔风险额度 ¥{{
+          fmt(data.riskLimit ?? 0)
+        }}，{{
+          data.stop ? "控制到 " + data.qty + " 股" : "保护线待核对，先观察"
+        }}。
+      </p>
       <div v-if="ruler" class="ruler-card">
         <div class="ruler-head">
-          <small>价格位置标尺（保护线 vs 现价 vs 买入区）</small>
-          <small>现价 ¥{{ fmt(data.price) }}</small>
+          <small>价格位置 · {{ data.day }}</small>
+          <small>收线价 ¥{{ fmt(data.price) }}</small>
         </div>
         <div class="ruler-track">
           <div
@@ -397,17 +371,22 @@ const todaySession = computed(
           <span v-if="ruler.stop != null"
             ><i class="dot-stop" />保护线 ¥{{ fmt(ruler.stop) }}</span
           >
-          <span><i class="dot-now" />现价 ¥{{ fmt(data.price) }}</span>
-          <span v-if="data.band"
-            ><i class="dot-band" />买价 ¥{{ fmt(data.band.low) }}–{{
-              fmt(data.band.high)
+          <span><i class="dot-now" />收线价 ¥{{ fmt(data.price) }}</span>
+          <span v-if="plannedBand"
+            ><i class="dot-band" />计划买入区 ¥{{ fmt(plannedBand.low) }}–{{
+              fmt(plannedBand.high)
             }}</span
           >
         </div>
       </div>
 
       <p v-if="data.buyRestriction" class="gate-banner">
-        买入观察拦截：<b>{{ data.buyRestriction }}</b>
+        暂缓买入 ·
+        <b>{{
+          data.buyRestriction === "大盘偏弱"
+            ? "沪深 300 收盘低于 20 日均线"
+            : data.buyRestriction
+        }}</b>
       </p>
 
       <div v-if="data.review" class="review-card" :class="'is-' + verdictTone">
@@ -418,7 +397,7 @@ const todaySession = computed(
           <b>{{
             !data.buyAllowed
               ? "暂停新增买入"
-              : data.review.factor === 0.5
+              : data.effectiveFactor === 0.5
                 ? "最多用半份预算"
                 : "最多用一份预算"
           }}</b>
@@ -440,40 +419,17 @@ const todaySession = computed(
       </div>
 
       <div class="kpi-grid">
-        <article class="kpi-tile">
-          <small>{{ todaySession ? "今天" : "下一交易时段" }}参考买价</small>
-          <strong>{{
-            data.band
-              ? "¥" + fmt(data.band.low) + "–" + fmt(data.band.high)
-              : "待行情"
-          }}</strong>
-        </article>
-        <article class="kpi-tile">
-          <small>{{ data.buyRestriction ? "按资金试算" : "能买多少" }}</small>
-          <strong>{{ data.qty == null ? "待估算" : data.qty + " 股" }}</strong>
-          <small v-if="data.qty && data.estimatedCost !== null"
-            >约 ¥{{ fmt(data.estimatedCost) }}（含预估费）</small
-          >
-          <small v-if="data.budgetQty !== null && data.budgetQty !== data.qty"
-            >按预算 {{ data.budgetQty }} 股</small
-          >
-          <small v-if="data.qty === 0">{{
-            data.used
-              ? "本轮已登记买入"
-              : Number(data.cash) === 0 && !state!.book.cashConfirmed
-                ? "请先在交易台核对现金"
-                : Number(data.cash) === 0
-                  ? "已登记现金为 0 元"
-                  : "当前额度不足一手"
-          }}</small>
-        </article>
-        <article class="kpi-tile is-risk">
-          <small>买入保护线与最大试算亏额</small>
+        <article v-if="plannedBand" class="kpi-tile is-risk">
+          <small>买入保护线与风险估算</small>
           <strong>{{
             data.stop != null ? "¥" + fmt(data.stop) : "日线样本不足"
           }}</strong>
           <small v-if="data.riskAmount != null"
-            >跌至该线约亏 ¥{{ fmt(data.riskAmount) }}（未含费）</small
+            >跌至该线约亏 ¥{{ fmt(data.riskAmount) }}（含买卖费用）<template
+              v-if="data.riskPct != null"
+            >
+              · 占预算 {{ fmt(data.riskPct) }}%</template
+            ></small
           >
           <small>跳空或 T+1 当日不可卖时实际亏损可能更大</small>
         </article>
@@ -491,7 +447,7 @@ const todaySession = computed(
           >
         </article>
         <article v-if="data.position" class="kpi-tile">
-          <small>持仓收益率</small>
+          <small>持仓收益率（未扣卖出税费）</small>
           <strong
             :class="
               data.holdingReturn == null || !data.holdingReturn
@@ -511,16 +467,13 @@ const todaySession = computed(
           <div v-else class="exit-list">
             <div v-for="x in data.exits" :key="x.id">
               <strong>{{
-                x.nextLine == null ? "等待足够日线" : "跌至 ¥" + fmt(x.nextLine)
+                x.target == null
+                  ? "等待有效保护线"
+                  : data.day + " 保护线 ¥" + fmt(x.target)
               }}</strong>
-              <small v-if="x.nextLine != null && x.atrMultiple < 2"
-                >浮盈已触发保护收紧（{{ x.atrMultiple }}×ATR 锁利）</small
+              <small v-if="x.nextLine != null && x.nextLine !== x.target"
+                >下一交易日保护线 ¥{{ fmt(x.nextLine) }}</small
               >
-              <small v-if="x.nextLine != null">{{
-                error || data.warnings.length
-                  ? "行情待更新"
-                  : holdingDiscipline(data.price, x.nextLine, x.tradable)
-              }}</small>
               <small>剩余 {{ x.qty }} 股 · 当前可卖 {{ x.tradable }} 股</small>
             </div>
           </div>
@@ -538,7 +491,7 @@ const todaySession = computed(
                 : fmt(data.dailyAmount / 100000000) + " 亿元"
             }}
           </p>
-          <p v-if="data.basis">
+          <p v-if="plannedBand && data.basis">
             买入条件为 5 分钟收盘突破
             {{ fmt(data.basis.high) }} 元，且落在参考买价内。
           </p>
@@ -575,6 +528,22 @@ const todaySession = computed(
   display: grid;
   gap: 14px;
 }
+.break-even {
+  display: grid;
+  gap: 4px;
+  padding-top: 10px;
+  border-top: 1px solid var(--edge);
+}
+.break-even > div {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 4px 12px;
+}
+.break-even strong {
+  font-size: 20px;
+}
 .quote-hero {
   display: flex;
   align-items: center;
@@ -601,57 +570,11 @@ const todaySession = computed(
   display: grid;
   gap: 12px;
 }
-.order-slip.is-ready {
-  border-color: #ebb973;
-  background: linear-gradient(180deg, #fff7eb 0%, #ffffff 100%);
-}
-.order-slip.is-sell.is-ready {
-  border-color: #ebb0ae;
-  background: linear-gradient(180deg, #fef2f1 0%, #ffffff 100%);
-}
-.order-slip header,
-.slip-title {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-.slip-fields {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 10px;
-}
-.slip-cell {
-  padding: 9px 11px;
-  border-radius: 9px;
-  background: var(--surface);
-  border: 1px solid var(--edge);
-}
-.slip-cell small {
-  display: block;
-  margin-bottom: 3px;
-}
-.slip-cell b {
-  font-size: 15px;
-  color: var(--ink);
-}
-.code-copy {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-}
-.c-buy,
 .c-gain {
-  color: var(--gain) !important;
+  color: var(--gain);
 }
-.c-sell,
 .c-loss {
-  color: var(--loss) !important;
-}
-.slip-note {
-  color: var(--muted);
+  color: var(--loss);
 }
 .slip-actions {
   display: flex;
@@ -659,11 +582,6 @@ const todaySession = computed(
   gap: 8px;
   flex-wrap: wrap;
   padding-top: 4px;
-}
-.monitor-on {
-  color: var(--loss);
-  font-weight: 560;
-  margin-left: auto;
 }
 .panel-box {
   display: grid;
@@ -826,7 +744,6 @@ const todaySession = computed(
   display: block;
 }
 @media (max-width: 520px) {
-  .slip-fields,
   .kpi-grid {
     grid-template-columns: 1fr;
   }

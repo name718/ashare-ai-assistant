@@ -62,7 +62,8 @@ test("按滴聊格式投递，去重、重试、失效与取消均保留在 SQLi
   assert.equal(messages[0], message);
   const time = "2026-12-11T09:40:00+08:00",
     quoteTime = Date.parse(time);
-  t.mock.method(Date, "now", () => quoteTime + 1000);
+  let clock = quoteTime + 1000;
+  t.mock.method(Date, "now", () => clock);
   const alert = {
     code: "600001",
     price: "5.10 元",
@@ -108,4 +109,64 @@ test("按滴聊格式投递，去重、重试、失效与取消均保留在 SQLi
   await deliverSignals();
   assert.equal(messages.length, 7);
   assert.match(messages.at(-1)!, /卖出提醒/);
+  const beforeLunch = "2026-12-11T11:25:00+08:00";
+  clock = Date.parse(beforeLunch) + 1000;
+  enqueueTradeAlert({
+    ...alert,
+    side: "卖出",
+    code: "601000",
+    at: beforeLunch,
+    expires: Date.parse(beforeLunch) + 360000,
+  });
+  await deliverSignals();
+  assert.match(messages.at(-1)!, /唐山港 601000/);
+  assert.match(messages.at(-1)!, /过期时间 [^\n]*11:30:00/);
+  // 旧版待发送的11:25提醒即使数据库写的是11:31，也不能在午休投递。
+  enqueueSignal(
+    "signal/2026-12-11/600005/卖出",
+    legacy,
+    Date.parse(beforeLunch) + 360000,
+  );
+  clock = Date.parse("2026-12-11T11:30:01+08:00");
+  await deliverSignals();
+  assert.equal(messages.length, 8);
+  assert.equal(notificationState().last, "已失效");
+  const afternoon = "2026-12-11T14:54:42+08:00";
+  clock = Date.parse(afternoon) + 1000;
+  const evidence = {
+    name: "唐山港",
+    source: "测试",
+    feed: "live" as const,
+    reason: "回归",
+    range: { low: 5.09, high: 5.11 },
+    quote: {},
+    review: null,
+    account: { positions: [], cash: "1000", date: "2026-12-11" },
+    marks: {},
+  };
+  const live = {
+    ...alert,
+    at: afternoon,
+    side: "卖出" as const,
+    code: "600006",
+    expires: clock + 300000,
+  };
+  enqueueTradeAlert(live, evidence);
+  const queued = db
+    .prepare("SELECT expires,paperSnapshot FROM dichat_outbox WHERE id=?")
+    .get("signal/2026-12-11/600006/卖出")!;
+  assert.equal(queued.expires, Date.parse("2026-12-11T14:55:00+08:00"));
+  assert.equal(
+    JSON.parse(String(queued.paperSnapshot)).expires,
+    queued.expires,
+  );
+  const early = "2026-12-11T14:45:37+08:00";
+  clock = Date.parse(early) + 5000;
+  enqueueTradeAlert({ ...live, at: early, code: "600007" }, evidence);
+  assert.equal(
+    db
+      .prepare("SELECT expires FROM dichat_outbox WHERE id=?")
+      .get("signal/2026-12-11/600007/卖出")?.expires,
+    Date.parse(early) + 60000,
+  );
 });

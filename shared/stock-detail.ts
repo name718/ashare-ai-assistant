@@ -83,15 +83,13 @@ export function sellReferences(
     today = shDay(now);
   let balance = available;
   const lots = remainingLots(entries, q.code);
-  const total = lots.reduce((n, l) => n + l.qty, 0);
-  const orderQty = (n: number) => (n === total ? n : Math.floor(n / 100) * 100);
   const sessions = riskSessions(history, quoteDay, q.indicatorDay);
   const last = q.bars.at(-1);
   const age = now - Date.parse(q.at);
   const fresh =
     quoteDay === today &&
     age >= 0 &&
-    age <= 360000 &&
+    age < 360000 &&
     !!last?.v &&
     !q.warnings.length;
   return lots.map((lot) => {
@@ -125,8 +123,7 @@ export function sellReferences(
     const nextLine = nextProt.line;
     const atrMultiple = nextProt.multiple;
     const eligible = lot.initial || lot.day < today;
-    const planned = orderQty(lot.qty);
-    const tradable = eligible ? orderQty(Math.min(planned, balance)) : 0;
+    const tradable = eligible ? Math.min(lot.qty, balance) : 0;
     balance -= tradable;
     const reached =
       fresh && target != null && q.price <= target && tradable > 0;
@@ -135,9 +132,36 @@ export function sellReferences(
       target,
       nextLine,
       atrMultiple,
-      planned,
+      planned: lot.qty,
       tradable,
       reached,
     };
   });
+}
+
+// 盘口和提醒共用本交易日生效的保护线。同价批次合并，保留各档可卖股数。
+export function holdingProtection(exits: ReturnType<typeof sellReferences>) {
+  const quantities = new Map<number, number>();
+  let protectionQty = 0;
+  for (const x of exits) {
+    if (x.target == null) continue;
+    quantities.set(x.target, (quantities.get(x.target) ?? 0) + x.tradable);
+    if (x.reached) protectionQty += x.tradable;
+  }
+  // 分笔成交先合并再按整手计算。高档不足一手的余量顺延，全部平仓才允许剩余零股。
+  const total = exits.reduce((n, lot) => n + lot.qty, 0);
+  const orderQty = (n: number) => (n === total ? n : Math.floor(n / 100) * 100);
+  let sum = 0;
+  const protectionLevels = [...quantities]
+    .sort(([a], [b]) => b - a)
+    .map(([price, shares]) => {
+      const previous = orderQty(sum);
+      sum += shares;
+      return { price, qty: orderQty(sum) - previous };
+    });
+  return {
+    protectionLevels,
+    holdingStops: protectionLevels.map((level) => level.price),
+    protectionQty: orderQty(protectionQty),
+  };
 }

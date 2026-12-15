@@ -1,9 +1,13 @@
-import { book, settledDay } from "./storage";
+import { marketSummary } from "#desk/market-regime";
+import { book, db, put, settledDay } from "./storage";
+import { dailyCoach, executionReview, morningRisk } from "./daily-coach";
+import type { PaperEvidence } from "#paper-tracking";
 import { monitor } from "./engine";
 import { akshareQuotes } from "./akshare";
 import { refreshIndex } from "./index-history";
 import { marks } from "./performance-marks";
 import { currentPlan, planKey } from "./daily-plan";
+import { baseProfile } from "#desk/codex";
 import { buyRows } from "#desk/daily-plan";
 import { ledgerView } from "#desk/ledger";
 import { closedTradeStats, netHistory } from "#desk/account-review";
@@ -15,6 +19,23 @@ import type { ReportKind } from "#desk/trading-schedule";
 
 const val = (n: number | null | undefined) =>
   n != null && Number.isFinite(n) ? n.toFixed(2) : "待核对";
+
+function alertRange(id: string, code: string) {
+  try {
+    const row = db
+      .prepare("SELECT snapshot FROM paper_alert WHERE id=? AND code=?")
+      .get(id, code);
+    if (!row) return;
+    const snapshot = JSON.parse(String(row.snapshot)) as {
+      side: string;
+      evidence: PaperEvidence;
+    };
+    return snapshot.side === "买入" ? snapshot.evidence.range : null;
+  } catch {
+    // 旧提醒可能缺失快照，不用当前买入区间替代历史依据。
+    return null;
+  }
+}
 export async function scheduledReport(
   kind: ReportKind,
   day: string,
@@ -83,18 +104,14 @@ export async function scheduledReport(
         monitor.planMessage === "预案已更新";
     const prices = Object.fromEntries(quotes.map((q) => [q.code, q.price]));
     const picks = valid ? buyRows(plan!.buys, ac, b.settings, prices) : [];
-    const trend = !benchmark
-      ? "大盘资料待核对，只观察"
-      : benchmark.close < benchmark.ma
-        ? "大盘偏弱，只观察"
-        : "大盘达到均线条件，仍须等盘中确认";
+    const trend = marketSummary(benchmark);
     return [
       `**观市 · ${day} 盘前简报**`,
       trend,
       ...(picks.length
         ? picks.map(
             (p) =>
-              `${p.name} ${p.code} · 参考 ${val(p.low)}–${val(p.high)} 元 · 按可用现金 ${p.actualQty} 股`,
+              `${p.name} ${p.code} · 参考 ${val(p.low)}–${val(p.high)} 元 · 按可用现金 ${p.actualQty} 股 · ${morningRisk(p, b.settings)}`,
           )
         : [
             valid && !plan?.reviewWarning
@@ -144,6 +161,18 @@ export async function scheduledReport(
         : b.settings.hideReportAmounts !== false
           ? "已隐藏"
           : val(n) + " 元";
+    const coach = await dailyCoach(
+      day,
+      executionReview(b, history, day, day, alertRange),
+      b.settings.analyst,
+      undefined,
+      b.settings.analyst === "codex" &&
+        process.env.ASHARE_AGENT_DRIVER !== "http"
+        ? 20000
+        : 6000,
+      baseProfile(b.settings.codex),
+    );
+    put("dailyCoach", JSON.stringify(coach));
     return [
       `**观市 · ${day} 盘后小结**`,
       `沪深300收盘 ${val(benchmark?.close)} 点`,
@@ -153,7 +182,8 @@ export async function scheduledReport(
         (p) =>
           `${p.name} · 下个交易日保护线 ${val(p.line)}${p.line != null ? (p.raised ? "（已上移）" : "（未上移）") : ""}`,
       ),
-      "今天若有券商成交，记得回网页登记。",
+      "收盘复盘 · " + coach.summary,
+      "下一步 · " + coach.tip,
     ].join("\n");
   }
   const monday = shDay(Date.parse(day + "T12:00:00+08:00") - 4 * 86400000);
@@ -163,6 +193,7 @@ export async function scheduledReport(
   const full =
     complete && !!base && net.curve[0]?.day === base && last?.day === day;
   const stats = closedTradeStats(b.ledger, monday, day);
+  const review = executionReview(b, history, monday, day, alertRange);
   const rate = (s: typeof stats.manual) =>
     s.count ? val(s.winRate) + "%（" + s.count + " 笔）" : "本周无已平仓样本";
   return [
@@ -172,5 +203,7 @@ export async function scheduledReport(
       : "本周净值对比和回撤待核对（缺完整基准、收盘价或期间有账户校正）",
     `关联建议胜率 · ${rate(stats.linked)}`,
     `自主买入胜率 · ${rate(stats.manual)}`,
+    "本周执行 · " + review.summary,
+    "下周提醒 · " + review.tips[0],
   ].join("\n");
 }

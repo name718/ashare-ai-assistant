@@ -129,3 +129,16 @@ test("高开超过 3% 过滤与不同 ATR 倍数影响回测结果", () => {
   assert.equal(tight.closedTrades, 1);
   assert.equal(wide.closedTrades, 0);
 });
+
+test("日线刚触及参考下沿时，禁止按当日最高价以上的价格成交", () => {
+  const days = makeDays(26);
+  const index = days.map((day, i) => ({ day, close: 3500 + i * 15 }));
+  const bars = steadySeries(days, 10, 0.02);
+  bars[19]!.h = 11.2;
+  Object.assign(bars[20]!, { h: 10.6, l: 9.8 });
+  Object.assign(bars[21]!, { o: 10.4, h: 10.61, l: 10.3, c: 10.5 });
+  Object.assign(bars[22]!, { o: 8.5, h: 8.6, l: 8.4, c: 8.45 });
+  const first = runBacktest(index, { "601000": bars }).trades[0];
+  assert.equal(first?.buyDay, days[21]);
+  assert.equal(first?.buyPrice, 10.61);
+});

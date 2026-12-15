@@ -6,6 +6,7 @@ import signal
 import threading
 
 import akshare as ak
+import pandas as pd
 import requests
 
 CN = timezone(timedelta(hours=8))
@@ -78,34 +79,84 @@ def spot(code):
     return latest[1] if latest else None
 
 
+def _session_rows(frame, now, period, lots):
+    """先核对日期、收线和量价，再比较来源。不能让坏行挡住备用接口。"""
+    rows = frame.rename(columns=EM_COLUMNS).copy()
+    time = pd.to_datetime(rows["day"], errors="coerce", format="%Y-%m-%d %H:%M:%S")
+    minute = time.dt.hour * 60 + time.dt.minute
+    regular = (minute.between(571, 690) | minute.between(781, 900))
+    rows["day"] = time
+    rows = rows.loc[regular & (time <= now) & (time.dt.day_of_week < 5)
+                    & (minute % period == 0) & (time.dt.second == 0)].copy()
+    fields = ["open", "close", "high", "low", "volume"]
+    for name in fields:
+        rows[name] = pd.to_numeric(rows[name], errors="coerce")
+    if lots:
+        rows["volume"] = rows["volume"].astype(float) * 100
+    if "amount" in rows:
+        rows["amount"] = pd.to_numeric(rows["amount"], errors="coerce")
+        rows["amount"] = rows.amount.where(rows.amount.ge(0) & rows.amount.lt(math.inf))
+    valid = ((rows.low > 0) & (rows.high < math.inf)
+             & (rows.open >= rows.low) & (rows.open <= rows.high)
+             & (rows.close >= rows.low) & (rows.close <= rows.high)
+             & (rows.volume >= 0) & (rows.volume < math.inf))
+    return rows.loc[valid].drop_duplicates("day", keep="last").sort_values("day")
+
+
+def _rollup_five(rows):
+    # 东财分时走独立的 trends2 接口。右端收线，剔除 09:30、13:00 后，
+    # 每个 5 分钟桶必须有五个不同的分钟，不补缺、不跨午休拼接。
+    group = rows.groupby(rows.day.dt.ceil("5min"))
+    rules = {"open": "first", "close": "last", "high": "max", "low": "min", "volume": "sum"}
+    result = group.agg(rules)
+    if "amount" in rows:
+        result["amount"] = group["amount"].sum(min_count=5)
+    return result.loc[group.size() == 5].reset_index()
+
+
 def five_minutes(code):
     symbol = ("sh" if code.startswith("6") else "sz") + code
     best = None
-    now = market_time()
-    target = expected_bar(now, 5)
-    for source in ("sina", "em"):
+    # 三路各 6 秒，另给参考价两路共 8 秒，保留 Python 启动和输出时间。
+    for source, label in (("sina", "新浪财经"), ("em", "东方财富"), ("em1", "东方财富分时合成")):
         try:
-            with deadline(10):
+            with deadline(6):
+                period = 1 if source == "em1" else 5
                 if source == "sina":
                     frame = ak.stock_zh_a_hist_min_sina(symbol=symbol, period="5", adjust="")
                 else:
-                    frame = ak.stock_zh_a_hist_min_em(symbol=code, period="5", adjust="").rename(columns=EM_COLUMNS)
-                frame = frame.dropna(subset=["day", "open", "close", "high", "low", "volume"]).copy()
-                frame["day"] = frame["day"].astype(str)
-                frame = frame.loc[frame.day <= str(now)].sort_values("day").drop_duplicates("day")
-                frame = frame[frame.day.str.match(r".*:(?:[0-5][05]):00$")]
-                if source == "em":
-                    frame["volume"] = frame["volume"].astype(float) * 100
-                stamp = datetime.fromisoformat(frame.iloc[-1]["day"])
-                if best is None or stamp > best[0]:
-                    best = stamp, frame, "新浪财经" if source == "sina" else "东方财富"
-                if target is None or stamp >= target:
+                    frame = ak.stock_zh_a_hist_min_em(symbol=code, period=str(period), adjust="")
+                now = market_time()
+                frame = _session_rows(frame, now, period, source != "sina")
+                if period == 1:
+                    frame = _rollup_five(frame)
+                if frame.empty:
+                    continue
+                stamp = frame.day.iloc[-1]
+                traded = frame.volume.iloc[-1] > 0
+                key = (stamp, traded)
+                if best is None or key > best[0]:
+                    best = key, frame, label
+                target = expected_bar(now, 5)
+                if traded and (target is None or stamp >= target):
                     break
         except Exception:
             continue
     if not best:
         raise ValueError("未取得有效五分钟行情")
-    return best[1:]
+    _, frame, label = best
+    frame["day"] = frame.day.dt.strftime("%Y-%m-%d %H:%M:%S")
+    return frame, label
+
+
+def delayed_bar(last):
+    # 刚跨过五分钟边界时上一根可能仍在六分钟有效窗口内，不能冒充本轮收线。
+    now = market_time()
+    target = expected_bar(now, 5)
+    minute = now.hour * 60 + now.minute
+    if target is None or not (575 <= minute <= 690 or 785 <= minute < 900):
+        return False
+    return datetime.fromisoformat(last["t"]) < target or last["v"] <= 0
 
 
 def stock_rows(source, code, start, end, adjust):

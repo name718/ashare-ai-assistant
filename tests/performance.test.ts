@@ -64,3 +64,20 @@ test("missing previous close stays unknown", () => {
     null,
   );
 });
+test("入金不影响当日盈亏，休市日只更新现金不生成收益行", () => {
+  const entries: Entry[] = [
+    base,
+    { ...base, at: day + "T02:00:00Z", cashOnly: true, cashDelta: "300" },
+    { ...base, at: "2026-12-12T02:00:00Z", cashOnly: true, cashDelta: "-100" },
+  ];
+  const result = performance(
+    entries,
+    marks,
+    Date.parse("2026-12-12T09:00:00Z"),
+  );
+  assert.deepEqual(
+    result.days.map((r) => r.day),
+    [day, "2026-12-09"],
+  );
+  assert.equal(result.days[0]?.value, 6);
+});

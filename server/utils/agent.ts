@@ -4,6 +4,7 @@ import { mkdtemp, readFile, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
+import { defaultCodex, profileName, type CodexProfile } from "#desk/codex";
 // launchd 不读取用户的 shell 配置。仅为 Codex 子进程补上已启用的本机代理。
 export function macLoopbackProxy(settings: string) {
   if (!/^\s*HTTPSEnable\s*:\s*1\s*$/m.test(settings)) return;
@@ -55,8 +56,12 @@ const reviewedOutput = z
   .object({ choices: z.array(choice.extend({ review: card })).max(40) })
   .strict();
 export type Choice = z.infer<typeof choice> & { review?: z.infer<typeof card> };
-export const agentLabel = () =>
-  process.env.ASHARE_AGENT_DRIVER === "http" ? "兼容 HTTP API" : "本机 Codex";
+export const agentLabel = (profile?: CodexProfile) =>
+  process.env.ASHARE_AGENT_DRIVER === "http"
+    ? "兼容 HTTP API"
+    : profile
+      ? "本机 Codex · " + profileName(profile)
+      : "本机 Codex";
 async function httpReply(
   prompt: string,
   schema: unknown,
@@ -113,7 +118,7 @@ export async function runAgent<T>(
   format: z.ZodType<T>,
   signal?: AbortSignal,
   probe = false,
-  quickReview = false,
+  profile: CodexProfile = defaultCodex,
 ): Promise<T> {
   const dir = await mkdtemp(join(tmpdir(), "ashare-analysis-"));
   try {
@@ -132,13 +137,14 @@ export async function runAgent<T>(
     signal?.throwIfAborted();
     await new Promise<void>((resolve, reject) => {
       const child = spawn(
-        "codex",
+        process.env.ASHARE_CODEX_BIN || "codex",
         [
           "exec",
           "--ephemeral",
-          ...(probe || quickReview
-            ? ["-c", 'model_reasoning_effort="low"']
-            : []),
+          "--model",
+          profile.model,
+          "-c",
+          'model_reasoning_effort="' + profile.effort + '"',
           "--skip-git-repo-check",
           "--ignore-user-config",
           "--disable",
@@ -192,7 +198,14 @@ export async function runAgent<T>(
       let failure = "Codex 未完成分析，请检查登录、网络或使用额度";
       child.stderr.on("data", (chunk: Buffer) => {
         const line = chunk.toString();
-        if (/unauthorized|not logged in|401 Unauthorized/i.test(line))
+        if (
+          /model is not supported|unsupported model|model_not_found|reasoning.*not supported|invalid value.*reasoning/i.test(
+            line,
+          )
+        )
+          failure =
+            "当前 Codex 账号或 CLI 不支持该模型或推理强度，请换一组设置再测试";
+        else if (/unauthorized|not logged in|401 Unauthorized/i.test(line))
           failure = "Codex 登录已失效，请在本机运行 codex login 后重试";
         else if (/rate limit|quota exceeded|usage limit/i.test(line))
           failure = "Codex 使用额度或请求频率已达上限，请稍后重试";
@@ -225,6 +238,7 @@ export async function consult(
   signal?: AbortSignal,
   probe = false,
   plan = false,
+  profile: CodexProfile = defaultCodex,
 ): Promise<Choice[]> {
   const format = plan ? reviewedOutput : output;
   const prompt =
@@ -234,20 +248,27 @@ export async function consult(
       : "add只用于候选入池，buy和sell只在对应程序信号存在时选择，可返回hold或空数组。") +
     "reason解释观测与不确定性，condition写可验证的后续观察条件。新闻标题不能代替已核实的公告正文。不得承诺收益。\n" +
     JSON.stringify(snapshot);
-  return (await runAgent(prompt, format, signal, probe, plan)).choices;
+  return (await runAgent(prompt, format, signal, probe, profile)).choices;
 }
 
-let pendingProbe: Promise<{ ok: true }> | undefined;
-export function testConnection() {
-  if (!pendingProbe)
-    pendingProbe = consult(
-      { task: "连接测试，仅返回空 choices。" },
-      undefined,
-      true,
-    )
-      .then(() => ({ ok: true as const }))
-      .finally(() => {
-        pendingProbe = undefined;
-      });
-  return pendingProbe;
+let pendingProbe: { key: string; task: Promise<{ ok: true }> } | undefined;
+export function testConnection(profile: CodexProfile = defaultCodex) {
+  const key = agentLabel(profile);
+  if (pendingProbe) {
+    if (pendingProbe.key !== key) throw Error("另一组模型正在测试，请稍后再试");
+    return pendingProbe.task;
+  }
+  const task = consult(
+    { task: "连接测试，仅返回空 choices。" },
+    undefined,
+    true,
+    false,
+    profile,
+  )
+    .then(() => ({ ok: true as const }))
+    .finally(() => {
+      pendingProbe = undefined;
+    });
+  pendingProbe = { key, task };
+  return task;
 }

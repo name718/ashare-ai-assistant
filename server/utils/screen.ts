@@ -4,6 +4,7 @@ import { demoQuote, query, tsCode } from "./market";
 import { akshareQuotes } from "./akshare";
 import { researchSignals } from "../../shared/akshare";
 import { continuous } from "./market";
+import { analysisProfile } from "#desk/codex";
 import { consult } from "./agent";
 import { book, get, update, audit } from "./storage";
 
@@ -200,10 +201,16 @@ export async function screen(isCurrent: () => boolean) {
     if (!picks.length || !isCurrent()) return 0;
     const choices =
       s.analyst === "codex"
-        ? await consult({
-            task: "根据已完成行情初选。只允许add或hold。入池理由引用指标，写明仍需观察的触发条件。",
-            candidates: picks,
-          })
+        ? await consult(
+            {
+              task: "根据已完成行情初选。只允许add或hold。入池理由引用指标，写明仍需观察的触发条件。",
+              candidates: picks,
+            },
+            undefined,
+            false,
+            false,
+            analysisProfile(s.codex),
+          )
         : picks.map((p) => ({
             code: p.code,
             action: "add",

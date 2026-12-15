@@ -118,7 +118,7 @@ export function reviewInputs(
         : same.length >= 2
           ? "该行业已有两只持仓"
           : "");
-  const cap = block
+  const cap: 0 | 0.5 | 1 = block
     ? 0
     : same.length || info?.news == null || info?.pe == null || info?.cap == null
       ? 0.5

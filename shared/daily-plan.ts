@@ -1,4 +1,7 @@
 import { Decimal } from "decimal.js";
+import { cappedFactor, type MarketFactor } from "#desk/market-regime";
+import { marketOpen } from "#desk/trading-schedule";
+import { riskAdjustedShares } from "#desk/stock-risk";
 import { buyCapacity, simpleAmount, estimatedDebit } from "#desk/ledger";
 import {
   shDay,
@@ -36,6 +39,7 @@ export type PlanStock = {
   reason: string;
   review?: RiskReview;
   observeOnly?: boolean;
+  marketFactor?: MarketFactor;
   stop?: number;
 };
 export type DailyPlan = {
@@ -46,6 +50,9 @@ export type DailyPlan = {
   eligible: number;
   analyst: string;
   buys: PlanStock[];
+  // 仅供并行模拟，不参与买入提醒。
+  labCandidates?: PlanStock[];
+  baselineBuys?: PlanStock[];
   holdings: PlanStock[];
   poolReviews?: {
     code: string;
@@ -118,17 +125,17 @@ export function planStatus(
     return "参考已过期";
   const last = q.bars.at(-1);
   if (!last || last.t.slice(0, 10) <= basis.day) return "等待下一交易日收线";
-  const end = Date.parse(last.t.replace(" ", "T") + "+08:00"),
-    d = new Date(now + 28800000),
-    m = d.getUTCHours() * 60 + d.getUTCMinutes();
+  const end = Date.parse(last.t.replace(" ", "T") + "+08:00");
+  const at = Date.parse(q.at);
   if (
     last.t.slice(0, 10) !== shDay(now) ||
-    d.getUTCDay() === 0 ||
-    d.getUTCDay() === 6 ||
-    !((m >= 570 && m < 690) || (m >= 780 && m < 897)) ||
+    !marketOpen(now) ||
+    !Number.isFinite(end) ||
+    !Number.isFinite(at) ||
     now - end < 0 ||
-    now - end > 360000 ||
-    now - Date.parse(q.at) > 360000
+    now - end >= 360000 ||
+    now - at < 0 ||
+    now - at >= 360000
   )
     return "行情过期或已休市";
   if (q.previousDay !== basis.day) return "参考已过期";
@@ -173,18 +180,22 @@ export function buyRows(
         band.high,
         marks,
         { ...settings, budget: Decimal.max(0, budget).toString() },
-        s.review?.factor,
+        cappedFactor(s.review?.factor, s.marketFactor),
       );
-    const budgetQty =
+    const fundedQty = qty(cash, actualBudget);
+    const applyRisk = (shares: number) =>
+      riskAdjustedShares(shares, band.high, s.stop, settings);
+    const budgetQty = applyRisk(
         settings.budgetMode === "simple"
           ? qty(new Decimal(simpleAmount(settings)), bookRemaining)
           : qty(bookRemaining, bookRemaining),
-      actualQty = qty(cash, actualBudget);
+      ),
+      actualQty = applyRisk(fundedQty);
     const reserve = (q: number) => estimatedDebit(q, band.high);
     bookRemaining = bookRemaining.minus(reserve(budgetQty));
     cash = cash.minus(reserve(actualQty));
     actualBudget = actualBudget.minus(reserve(actualQty));
-    return { ...s, ...band, budgetQty, actualQty };
+    return { ...s, ...band, budgetQty, actualQty, fundedQty };
   });
 }
 export function reduceQuantity(available: number) {

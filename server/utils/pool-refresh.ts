@@ -51,7 +51,13 @@ export function rotatePool(
         a.code.localeCompare(b.code),
     )
     .slice(0, Math.max(0, cap - pending.length));
-  const selected = ranked.map((a) => old.get(a.code) ?? a.item!);
+  // 留池股票保留最初的入池时间、价格，更新本轮观察状态。
+  const selected = ranked.map((a) => {
+    const previous = old.get(a.code);
+    if (!previous) return a.item!;
+    if (!a.item!.defensive && !previous.defensive) return previous;
+    return { ...a.item!, at: previous.at, price: previous.price };
+  });
   const pool = [
     ...previous.filter((p) => fixed.has(p.code)),
     ...pending,

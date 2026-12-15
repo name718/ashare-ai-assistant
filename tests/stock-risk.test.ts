@@ -2,6 +2,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   cashAtRisk,
+  riskAdjustedShares,
+  riskBudget,
   dailyCandles,
   stockBuyGate,
 } from "../shared/stock-risk.ts";
@@ -24,7 +26,7 @@ test("市场和个股使用同日已收线数据，缺量、缺波幅、追高�
   assert.match(check(index, 10, 0.5, 1e8 - 1), /不足1亿元/);
   assert.match(check(index, 10, 0.5, 1e8, 10.5, 0.02), /弱于沪深300/);
   assert.match(check(), /成交额待核对/);
-  assert.equal(cashAtRisk(5.1, 4.8, 200), 60);
+  assert.equal(cashAtRisk(5.1, 4.8, 200), 70.5);
   assert.equal(cashAtRisk(5.1, null, 200), null);
 });
 test("仅汇总完整交易日成交额，缺失不得作为零填充", () => {
@@ -52,5 +54,25 @@ test("仅汇总完整交易日成交额，缺失不得作为零填充", () => {
     dailyCandles([{ ...bars[0]!, amount: undefined }, ...bars.slice(1)])[0]
       ?.amount,
     undefined,
+  );
+});
+
+test("单笔风险包含双边费用，只能减少股数，缺少保护时不生成可买股数", () => {
+  const auto = {
+    budgetMode: "auto",
+    budget: "10000",
+  } as import("../shared/types.ts").Settings;
+  assert.equal(riskBudget(auto), 100);
+  assert.equal(cashAtRisk(5.19, 4.91, 100), 38.26);
+  assert.equal(riskAdjustedShares(400, 5.19, 4.91, auto), 300);
+  assert.equal(riskAdjustedShares(100, 5.19, 4.91, auto), 100);
+  assert.equal(
+    riskAdjustedShares(100, 5.19, 4.91, { ...auto, riskLimit: "38.25" }),
+    0,
+  );
+  assert.equal(riskAdjustedShares(100, 5.19, null, auto), 0);
+  assert.equal(
+    riskAdjustedShares(200, 5.19, null, { ...auto, budgetMode: "simple" }),
+    200,
   );
 });

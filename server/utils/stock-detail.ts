@@ -1,20 +1,29 @@
+import { cappedFactor, marketRegime } from "#desk/market-regime";
 import { currentPlan, planKey } from "./daily-plan";
 import {
   cashAtRisk,
+  riskBudget,
+  riskAdjustedShares,
   protectionLine,
-  stockBuyGate,
+  planBuyRestriction,
 } from "../../shared/stock-risk";
 import { akshareQuotes } from "./akshare";
 import { marks } from "./performance-marks";
 import { book, get, put, settledDay } from "./storage";
-import { estimate, sellReferences } from "../../shared/stock-detail";
+import {
+  estimate,
+  holdingProtection,
+  sellReferences,
+} from "../../shared/stock-detail";
 import {
   planStatus,
+  buyRows,
   referenceBand,
   type PlanStock,
 } from "../../shared/daily-plan";
 import {
   buyCapacity,
+  buyingPower,
   trancheUsed,
   ledgerView,
   simpleAmount,
@@ -69,14 +78,17 @@ export async function stockDetail(code: string) {
   const review = verified?.poolReviews?.find((x) => x.code === code)?.review;
   const reviewedMode =
     b.settings.analyst === "codex" && b.settings.feed === "akshare";
-  const factor = reviewedMode
-    ? (verified?.buys.find((x) => x.code === code)?.review?.factor ?? 0)
-    : 1;
-  const qty =
+  const selected = verified?.buys.find((x) => x.code === code);
+  const marketFactor = marketRegime(verified?.marketTrend).factor;
+  const factor = cappedFactor(
+    marketFactor,
+    reviewedMode ? (selected?.review?.factor ?? 0) : 1,
+  );
+  const fundedQty =
     band && valued
       ? buyCapacity(account, code, band.high, prices, b.settings, factor)
       : null;
-  const budgetQty =
+  const budgetCapacity =
     band && valued
       ? buyCapacity(
           {
@@ -97,35 +109,42 @@ export async function stockDetail(code: string) {
     b.settings.budgetMode === "auto" &&
     !!basis &&
     trancheUsed(b.ledger, basis.day);
-  const actual = used ? 0 : qty;
+
   const stop = band && q.atr ? protectionLine(band.high, q.atr) : null;
-  const restriction = basis
-    ? stockBuyGate(
-        currentPlan()?.marketTrend,
-        basis.day,
-        basis.close,
-        q.ma,
-        q.atr,
-        q.dailyAmount,
-        q.mom20,
-      )
-    : "日线样本不足";
+  const limitQty = (n: number | null) =>
+    n != null && band
+      ? riskAdjustedShares(n, band.high, stop, b.settings)
+      : null;
+  const actual = used ? 0 : limitQty(fundedQty);
+  const budgetQty = limitQty(budgetCapacity);
+  const riskAmount =
+    band && actual ? cashAtRisk(band.high, stop, actual) : null;
+  // 买入未通过复核时，按原仓位上限说明一手的资金缺口，不把否决解释为现金不足。
+  const oneLot =
+    band && valued && !used ? estimatedDebit(100, band.high) : null;
+  const power = buyingPower(
+    account,
+    code,
+    prices,
+    b.settings,
+    factor || 1,
+  ).toDP(2, 1);
+  const shortfall =
+    oneLot && oneLot.gt(power) && (b.cashConfirmed || Number(account.cash) > 0)
+      ? {
+          required: oneLot.toNumber(),
+          difference: oneLot.minus(power).toNumber(),
+          reason: power.eq(account.cash) ? "可用现金" : "单笔可用额度",
+        }
+      : null;
+  const restriction = planBuyRestriction(verified?.marketTrend, q);
   const exits = sellReferences(b.ledger, q, history, held?.available || 0);
   return {
-    quote: {
-      ...q,
-      bars: q.bars.slice(-1),
-      holdingStops: exits
-        .flatMap((x) => (x.nextLine == null ? [] : [x.nextLine]))
-        .sort((a, b) => b - a),
-      protectionQty: exits.reduce(
-        (n, x) => n + (x.reached ? x.tradable : 0),
-        0,
-      ),
-    },
+    quote: { ...q, ...holdingProtection(exits) },
     code,
     review,
-    buyAllowed: !reviewedMode || factor > 0,
+    effectiveFactor: factor,
+    buyAllowed: factor > 0 && !restriction,
     buyRestriction:
       restriction ||
       (reviewedMode && !factor ? review?.risk || "等待本轮买入复核" : ""),
@@ -133,7 +152,14 @@ export async function stockDetail(code: string) {
     dailyAmount: q.dailyAmount,
     ma: q.ma,
     stop,
-    riskAmount: band && actual ? cashAtRisk(band.high, stop, actual) : null,
+    riskAmount,
+    shortfall,
+    fundedQty,
+    riskLimit: riskBudget(b.settings),
+    riskPct:
+      riskAmount != null && Number(b.settings.budget) > 0
+        ? (riskAmount / Number(b.settings.budget)) * 100
+        : null,
     day,
     at: q.at,
     price: q.price,
@@ -182,11 +208,15 @@ export function recordPriceAlerts(quotes: Quote[], priority?: PlanStock) {
   for (const p of ac.positions) {
     const q = quotes.find((q) => q.code === p.code);
     if (!q) continue;
-    for (const x of sellReferences(b.ledger, q, marks(p.code), p.available)) {
-      const id = ["protection", q.code, x.id, shDay(Date.parse(q.at))].join(
-        "/",
-      );
-      if (!x.reached || !x.target || alerts.some((a) => a.id === id)) continue;
+    const { protectionLevels, protectionQty } = holdingProtection(
+      sellReferences(b.ledger, q, marks(p.code), p.available),
+    );
+    const line = protectionLevels.find(
+      (level) => level.qty > 0 && q.price <= level.price,
+    );
+    if (protectionQty > 0 && line) {
+      const id = ["protection", q.code, shDay(Date.parse(q.at))].join("/");
+      if (alerts.some((a) => a.id === id)) continue;
       alerts.unshift({
         id,
         kind: "protection",
@@ -194,8 +224,8 @@ export function recordPriceAlerts(quotes: Quote[], priority?: PlanStock) {
         code: q.code,
         time: q.at,
         price: q.price,
-        qty: x.tradable,
-        target: x.target,
+        qty: protectionQty,
+        target: line.price,
       });
       changed = true;
     }
@@ -206,16 +236,14 @@ export function recordPriceAlerts(quotes: Quote[], priority?: PlanStock) {
     !trancheUsed(b.ledger, priority.basis.day)
   ) {
     const q = quotes.find((q) => q.code === priority.code);
-    if (q && planStatus("buy", priority.basis, q, true) === "已触发买入观察") {
+    if (
+      q &&
+      !q.warnings.length &&
+      !planBuyRestriction(currentPlan()?.marketTrend, q) &&
+      planStatus("buy", priority.basis, q, true) === "已触发买入观察"
+    ) {
       const band = referenceBand(priority.basis, "buy"),
-        qty = buyCapacity(
-          ac,
-          q.code,
-          band.high,
-          {},
-          b.settings,
-          priority.review?.factor,
-        );
+        qty = buyRows([priority], ac, b.settings, {})[0]!.actualQty;
       const id = "auto-buy/" + shDay(Date.parse(q.at));
       if (qty > 0 && !alerts.some((a) => a.id === id)) {
         alerts.unshift({

@@ -101,6 +101,25 @@ try {
     }),
   );
   await post("pool-add", await payload({ code: "600999", name: "招商证券" }));
+  for (const path of ["picks", "deliveries"]) {
+    const response = await fetch(url + "/api/" + path + "?page=1", {
+      headers: { Cookie: cookie },
+    });
+    assert.equal(response.status, 200);
+    assert.equal((await response.json()).total, 0);
+  }
+  const unchanged = (await state()).account.positions;
+  await post("account", await payload({ cash: "9900", positions: unchanged }));
+  assert.equal((await state()).book.ledger.at(-1).cashOnly, true);
+  await post(
+    "confirm-cash",
+    await payload({ cash: "10000", cashAction: "入金" }),
+  );
+  await post(
+    "confirm-cash",
+    await payload({ cash: "11000", cashAction: "出金" }),
+    false,
+  );
   const initial = (await state()).notifications;
   const prefs = { ...initial.settings, buy: false, morningTime: "09:18" };
   const n = {
@@ -163,7 +182,18 @@ try {
   assert.equal(status.account.positions[0].shares, 600);
   assert.equal(status.account.positions[0].available, 500);
   await post("fill", await payload({ ...f, qty: 601, side: "sell" }), false);
+  assert.deepEqual((await post("receipt-alerts", f)).items, []);
+  await post("fill", await payload({ ...f, alertId: "unknown" }), false);
+  await post(
+    "confirm-cash",
+    await payload({ cash: "8920", cashAction: "出金" }),
+  );
   await post("void", await payload({ id: f.requestId }));
+  assert.equal((await state()).account.cash, "9900.00");
+  await post(
+    "confirm-cash",
+    await payload({ cash: "10000", cashAction: "余额核对" }),
+  );
   assert.equal((await state()).account.cash, "10000.00");
   await post("logout", {});
   assert.equal(

@@ -1,10 +1,11 @@
 import { z } from "zod";
 import { paperReport } from "#paper-tracking";
+import { baseProfile } from "#desk/codex";
 import { agentLabel, runAgent } from "#svc/agent";
 import { closedTradeStats } from "#desk/account-review";
 import { db } from "#desk/database";
 import { ledgerView } from "#desk/ledger";
-import type { Book } from "#desk/types";
+import { shDay, type Book } from "#desk/types";
 
 export const coachReportSchema = z
   .object({
@@ -30,8 +31,11 @@ type PerfInput = {
   stats: ReturnType<typeof closedTradeStats>;
 };
 
+// 旧版报告将模拟成交并入实盘样本，不再作为当前报告展示。
+const reviewKey = "aiReview:actual-closed-30d";
+
 export function latestAiReview(): StoredAiReview | null {
-  const row = db.prepare("SELECT v FROM kv WHERE k=?").get("aiReview") as
+  const row = db.prepare("SELECT v FROM kv WHERE k=?").get(reviewKey) as
     | { v?: string }
     | undefined;
   if (!row?.v) return null;
@@ -43,7 +47,10 @@ export function latestAiReview(): StoredAiReview | null {
 }
 
 export function buildReviewSnapshot(b: Book, perf?: PerfInput) {
-  const stats = perf?.stats ?? closedTradeStats(b.ledger);
+  const now = Date.now();
+  const since = shDay(now - 29 * 86400000),
+    through = shDay(now);
+  const stats = perf?.stats ?? closedTradeStats(b.ledger, since, through);
   const curve = perf?.curve ?? [];
   const drawdown = perf?.drawdown ?? null;
   const paper = paperReport(1);
@@ -59,13 +66,18 @@ export function buildReviewSnapshot(b: Book, perf?: PerfInput) {
   const closedTotal = stats.linked.count + stats.manual.count;
   const recentFills = b.ledger
     .flatMap((e) => (e.type === "fill" && !e.void ? [e] : []))
+    .filter((e) => {
+      const day = shDay(Date.parse(e.at));
+      return day >= since && day <= through;
+    })
+    .sort((a, b) => Date.parse(a.at) - Date.parse(b.at))
     .slice(-12)
     .map((e) => ({
-      day: e.at.slice(0, 10),
+      day: shDay(Date.parse(e.at)),
       code: e.fill.code,
       side: e.fill.side,
       qty: e.fill.qty,
-      linked: !!e.fill.idea,
+      linked: !!(e.fill.idea || e.fill.alertId),
     }));
   return {
     positionsCount: account.positions.length,
@@ -85,19 +97,19 @@ export function buildReviewSnapshot(b: Book, perf?: PerfInput) {
   };
 }
 
+function sampleNote(count: number) {
+  return `近 30 天的实盘平仓样本为 ${count} 笔。${count < 10 ? "样本偏少，暂难判断策略效果。" : "胜率仅反映这些已平仓交易。"}`;
+}
+
 export function ruleBasedReview(
   snap: ReturnType<typeof buildReviewSnapshot>,
 ): CoachReport {
-  const total = snap.closedTotal + snap.paperTracking.simulatedFills;
-  const lowSample = total < 10;
-  const headline =
-    total === 0
-      ? "当前尚无已平仓样本，先保持轻仓纪律积累记录"
-      : snap.accountReturnPct != null &&
-          snap.indexReturnPct != null &&
-          snap.accountReturnPct >= snap.indexReturnPct
-        ? `近 ${snap.periodDays} 个收盘日跑赢沪深 300，继续守住仓位与保护线`
-        : "当前样本表现偏弱或波动较大，先严格减少计划外操作";
+  const n = snap.closedTotal;
+  let headline = n
+    ? `近 30 天实盘已平仓 ${n} 笔，等待同期净值与指数数据。`
+    : "近 30 天尚无已平仓的实盘买入记录。";
+  if (n && snap.accountReturnPct != null && snap.indexReturnPct != null)
+    headline = `近 ${snap.periodDays} 个收盘日账户收益 ${snap.accountReturnPct}%，同期沪深 300 为 ${snap.indexReturnPct}%。`;
 
   const disciplineParts: string[] = [];
   if (snap.linkedStats.count > 0 || snap.manualStats.count > 0) {
@@ -109,37 +121,34 @@ export function ruleBasedReview(
   }
   if (snap.paperTracking.simulatedFills > 0) {
     disciplineParts.push(
-      `影子模拟盘已成交 ${snap.paperTracking.simulatedFills} 笔，相对冻结原持仓差额 ${snap.paperTracking.vsHoldDifference == null ? "待收盘核算" : snap.paperTracking.vsHoldDifference + " 元"}。`,
+      `模拟账户累计成交 ${snap.paperTracking.simulatedFills} 笔，相对原持仓差额${snap.paperTracking.vsHoldDifference == null ? "待估值" : " " + snap.paperTracking.vsHoldDifference + " 元"}。`,
     );
   }
 
   const weaknesses: string[] = [];
   if (snap.manualStats.count > snap.linkedStats.count)
-    weaknesses.push("自主交易笔数多于关联建议，容易引入情绪化追单。");
+    weaknesses.push("自主买入的平仓笔数更多，比较两组胜率时留意样本数。");
   if (snap.maxDrawdownPct != null && snap.maxDrawdownPct > 8)
     weaknesses.push(
       `近 30 天收盘最大回撤达 ${snap.maxDrawdownPct}%，需检查是否按保护线及时减仓。`,
     );
   if (!weaknesses.length)
-    weaknesses.push("有效闭环样本仍偏少，尚无法判断策略在不同市场下的稳定性。");
+    weaknesses.push(
+      n < 10
+        ? "实盘平仓记录较少，单笔盈亏对胜率的影响很大。"
+        : "近 30 天的胜率只反映这段行情。",
+    );
 
   const nextActions: string[] = [
-    "继续按自动分配分五份执行，弱市保持空仓或轻仓观察。",
-    "每次在券商实际成交后及时回填，确保保护线和复盘口径准确。",
+    "对照券商交割单，核实已登记的价格、股数和费用。",
   ];
-  if (lowSample)
-    nextActions.push(
-      "先通过影子模拟盘或小资金跑满 15–20 笔闭环，再评估是否调整资金规模。",
-    );
 
   return {
     headline,
     discipline: disciplineParts.join(" "),
     weaknesses: weaknesses.slice(0, 3),
     nextActions: nextActions.slice(0, 3),
-    sampleWarning: lowSample
-      ? `当前实盘与模拟闭环合计仅 ${total} 笔，样本量不足 10 笔，统计结论仅供纪律参考。`
-      : `基于 ${snap.closedTotal} 笔实盘平仓与 ${snap.paperTracking.simulatedFills} 笔模拟成交生成，仍需结合大盘周期持续观察。`,
+    sampleWarning: sampleNote(n),
   };
 }
 
@@ -152,10 +161,18 @@ export async function generateAiReview(
   let source: string;
   if (b.settings.analyst === "codex") {
     const prompt =
-      "你是个人 A 股新手交易复盘教练。仅根据所附实盘统计、净值回撤与影子模拟盘数据作答，不得编造未出现的成交、收益率或个股行情。用简洁大白话输出诊断：1) headline 一句话总评；2) discipline 对比关联建议与自主买入及模拟盘执行纪律；3) weaknesses 列出 1–3 个最具体失分点或风险；4) nextActions 给出 1–3 条下周可直接执行的动作；5) sampleWarning 明确说明样本是否充足（实盘+模拟不足 10 笔必须提示样本偏小）。不得承诺收益。\n" +
+      "你是个人 A 股新手交易复盘教练，仅根据所附记录总结纪律。closedTotal 是近 30 天实盘已平仓的买入批数。paperTracking 是单独的累计模拟结果，其中一次买入或卖出均可计为一次模拟成交。请分开评价。实盘样本少于 10 笔时说明局限。净值或指数缺失时不能判断跑赢跑输。避免给出未经记录支持的评价，也不要建议通过增加交易来积累样本。用简洁中文输出 headline、discipline、weaknesses、nextActions 和 sampleWarning。\n" +
       JSON.stringify(snap);
-    report = await runAgent(prompt, coachReportSchema);
-    source = agentLabel();
+    const profile = baseProfile(b.settings.codex);
+    report = await runAgent(
+      prompt,
+      coachReportSchema,
+      undefined,
+      false,
+      profile,
+    );
+    report.sampleWarning = sampleNote(snap.closedTotal);
+    source = agentLabel(profile);
   } else {
     report = ruleBasedReview(snap);
     source = "规则复盘";
@@ -163,11 +180,11 @@ export async function generateAiReview(
   const stored: StoredAiReview = {
     generatedAt: new Date().toISOString(),
     source,
-    sampleCount: snap.closedTotal + snap.paperTracking.simulatedFills,
+    sampleCount: snap.closedTotal,
     report,
   };
   db.prepare(
     "INSERT INTO kv VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
-  ).run("aiReview", JSON.stringify(stored));
+  ).run(reviewKey, JSON.stringify(stored));
   return stored;
 }

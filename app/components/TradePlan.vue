@@ -1,28 +1,25 @@
 <script setup lang="ts">
-import {
-  ElInput,
-  ElButton,
-  ElTag,
-  ElCollapse,
-  ElCollapseItem,
-} from "element-plus";
+import { ElInput, ElButton, ElCollapse, ElCollapseItem } from "element-plus";
 import {
   buyRows,
-  planStatus,
   reduceQuantity,
   referenceBand,
 } from "../../shared/daily-plan";
 import { capitalSplit, estimatedDebit, trancheUsed } from "../../shared/ledger";
-import { holdingDiscipline } from "../../shared/action-cue";
-import { cashAtRisk } from "../../shared/stock-risk";
+import { estimateSellBreakEven } from "../../shared/trade-fees";
+import { cashAtRisk, riskBudget } from "../../shared/stock-risk";
+import { marketRegime, marketSummary, cappedFactor } from "#desk/market-regime";
 import { catalog } from "../../shared/types";
 import { fmt, stamp, useDesk } from "../composables/useDesk";
-const emit = defineEmits<{ go: [tab: string]; stock: [code: string] }>();
+const emit = defineEmits<{
+  go: [tab: string];
+  stock: [code: string];
+  report: [name: string];
+}>();
 const { state, busy, send } = useDesk();
 const view = computed(() => state.value!);
 const mon = computed(() => view.value.monitor);
 const plan = computed(() => mon.value.plan);
-const quote = (code: string) => mon.value.quotes.find((q) => q.code === code);
 const marks = computed(() => {
   const out: Record<string, number> = {};
   for (const h of plan.value?.holdings || []) out[h.code] = h.basis.close;
@@ -42,6 +39,21 @@ const allocation = computed(() =>
   capitalSplit(view.value.account, view.value.book.settings.budget),
 );
 const first = computed(() => buys.value[0]);
+const riskLimit = computed(() => riskBudget(view.value.book.settings));
+function loss(row: (typeof buys.value)[number]) {
+  const amount = cashAtRisk(
+    row.high,
+    row.stop,
+    needsCash.value ? row.budgetQty : row.actualQty,
+  );
+  if (amount == null) return "待核对";
+  const budget = Number(view.value.book.settings.budget);
+  return (
+    "约亏 ¥" +
+    fmt(amount) +
+    (budget > 0 ? " · 占预算 " + fmt((amount / budget) * 100) + "%" : "")
+  );
+}
 const used = computed(
   () =>
     !!first.value && trancheUsed(view.value.book.ledger, first.value.basis.day),
@@ -57,15 +69,28 @@ async function confirmCash() {
     confirmedCash.value = "";
   }
 }
-const marketTone = computed(() => {
-  const trend = plan.value?.marketTrend;
-  if (!trend) return "is-pending";
-  return trend.close < trend.ma ? "is-weak" : "is-strong";
-});
+const trend = computed(() => plan.value?.marketTrend);
+const regime = computed(() => marketRegime(trend.value));
+const marketTone = computed(() =>
+  regime.value.deviation == null
+    ? "is-pending"
+    : regime.value.factor === 1
+      ? "is-strong"
+      : "is-weak",
+);
+const roundLimit = computed(() =>
+  used.value
+    ? 0
+    : Math.min(
+        Number(allocation.value.allowance),
+        Number(view.value.account.cash),
+        Number(allocation.value.tranche) *
+          cappedFactor(regime.value.factor, first.value?.review?.factor),
+      ),
+);
 const poolRows = computed(() =>
   view.value.book.pool.map((p) => ({
     ...p,
-    buy: buys.value.find((x) => x.code === p.code),
     review: plan.value?.poolReviews?.find((x) => x.code === p.code),
   })),
 );
@@ -78,25 +103,10 @@ const held = computed(() =>
   view.value.account.positions.map((h) => {
     const p = plan.value?.holdings.find((x) => x.code === h.code);
     const band = p ? referenceBand(p.basis, "sell") : undefined;
-    const q = quote(h.code),
-      stop = q?.holdingStops?.[0];
-    const discipline =
-      q && !q.warnings.length && stop
-        ? holdingDiscipline(q.price, stop, h.available)
-        : "";
-    return { h, p, band, stop, discipline };
+    const breakEven = estimateSellBreakEven(h.cost, h.shares);
+    return { h, p, band, breakEven };
   }),
 );
-const tagTone = (label: string, hasBuy: boolean) =>
-  label.includes("已触发")
-    ? "danger"
-    : hasBuy
-      ? "primary"
-      : label.includes("偏弱") ||
-          label.includes("不足") ||
-          label.includes("下方")
-        ? "warning"
-        : "info";
 </script>
 <template>
   <section class="card trade-plan">
@@ -129,13 +139,7 @@ const tagTone = (label: string, hasBuy: boolean) =>
     <div v-if="plan" class="market-pill" :class="marketTone" role="status">
       <div class="market-pill-left">
         <span class="regime-dot" />
-        <strong>{{
-          !plan.marketTrend
-            ? "大盘数据待更新 · 暂停新增买入"
-            : plan.marketTrend.close < plan.marketTrend.ma
-              ? "大盘偏弱 · 只跟踪持仓和观察股"
-              : "大盘筛选通过 · 等待个股买点"
-        }}</strong>
+        <strong>{{ marketSummary(trend) }}</strong>
       </div>
       <small v-if="plan.marketTrend"
         >沪深 300 · {{ plan.marketTrend.day }} 收盘<template
@@ -148,11 +152,59 @@ const tagTone = (label: string, hasBuy: boolean) =>
       >
     </div>
 
+    <div class="research-links">
+      <span>回调与支撑形态仅模拟</span>
+      <ElButton link type="primary" @click="emit('report', '策略对照')"
+        >策略对照</ElButton
+      >
+      <ElButton link type="primary" @click="emit('report', '选股跟踪')"
+        >选股跟踪</ElButton
+      >
+    </div>
+    <p v-if="mon.labWarning" class="note">{{ mon.labWarning }}</p>
+    <div class="subhead">
+      <h3>我的持仓保护</h3>
+      <small>{{ held.length }} 只</small>
+    </div>
+    <p v-if="!held.length" class="empty-inline">
+      当前空仓，<ElButton link type="primary" @click="emit('go', '我的账户')"
+        >去录入持仓</ElButton
+      >
+    </p>
+    <div v-else class="item-list">
+      <div
+        v-for="{ h, p, breakEven } in held"
+        :key="h.code"
+        class="holding-row"
+        role="button"
+        tabindex="0"
+        @click="emit('stock', h.code)"
+        @keydown.enter="emit('stock', h.code)"
+        @keydown.space.prevent="emit('stock', h.code)"
+      >
+        <div class="holding-row-top">
+          <div class="plan-row-title">
+            <strong>{{ p?.name || catalog[h.code] || h.code }}</strong>
+            <small>{{ h.shares }} 股（可卖 {{ h.available }}）</small>
+          </div>
+          <span class="holding-cta">详情 ›</span>
+        </div>
+        <TodayTradeLines :code="h.code" />
+        <span v-if="breakEven !== null"
+          >卖出保本价 <b>¥{{ fmt(breakEven) }}</b>
+          <small>（按全部 {{ h.shares }} 股一次卖出估算）</small></span
+        >
+      </div>
+    </div>
+
     <div v-if="auto" class="allocation">
       <div class="allocation-top">
         <small
           >自动分配（分 5 份）· 总投入 ¥{{ fmt(view.book.settings.budget) }} ·
-          每份 ¥{{ fmt(allocation.tranche) }}</small
+          每份 ¥{{ fmt(allocation.tranche) }} · 本轮上限
+          {{ !trend ? "待核对" : "¥" + fmt(roundLimit) }} · 单笔风险额度 ¥{{
+            fmt(riskLimit ?? 0)
+          }}</small
         >
         <ElButton
           v-if="first && !used"
@@ -160,7 +212,7 @@ const tagTone = (label: string, hasBuy: boolean) =>
           type="primary"
           size="small"
           @click="emit('stock', first.code)"
-          >打开速抄单 ›</ElButton
+          >查看买卖条件 ›</ElButton
         >
       </div>
       <div v-if="used" class="allocation-state">
@@ -175,13 +227,11 @@ const tagTone = (label: string, hasBuy: boolean) =>
           >
             {{ first.name }} <small>{{ first.code }}</small>
           </button>
-          <span class="price-pill"
-            >¥{{ fmt(first.low) }} – {{ fmt(first.high) }}</span
-          >
         </div>
+        <TodayTradeLines :code="first.code" buy-only />
         <div class="spotlight-grid">
           <div>
-            <small>{{ needsCash ? "按预算试算" : "触发参考股数" }}</small>
+            <small>{{ needsCash ? "按预算试算" : "计划股数" }}</small>
             <b>{{ needsCash ? first.budgetQty : first.actualQty }} 股</b>
           </div>
           <div>
@@ -198,14 +248,14 @@ const tagTone = (label: string, hasBuy: boolean) =>
             >
           </div>
           <div v-if="first.stop != null">
-            <small>保护线 / 预计风险</small>
-            <b class="risk-val"
-              >¥{{ fmt(first.stop) }}
-              <em v-if="first.actualQty"
-                >(-¥{{
-                  fmt(cashAtRisk(first.high, first.stop, first.actualQty)!)
-                }})</em
-              ></b
+            <small>保护线 · 含买卖费用估算</small>
+            <b class="risk-val">¥{{ fmt(first.stop) }}</b>
+            <small v-if="needsCash ? first.budgetQty : first.actualQty">{{
+              loss(first)
+            }}</small>
+            <small v-if="first.fundedQty > first.actualQty"
+              >按风险额度从 {{ first.fundedQty }} 股减至
+              {{ first.actualQty }} 股</small
             >
           </div>
         </div>
@@ -218,9 +268,11 @@ const tagTone = (label: string, hasBuy: boolean) =>
               : "正在分析股票池和持仓…"
             : plan?.reviewWarning
               ? "复核不完整，暂未确认买点"
-              : plan
-                ? "本轮暂无达标买点，先观察"
-                : "点「重新分析」查看股票池和持仓"
+              : trend && regime.factor === 0
+                ? "收盘低于均线，仅跟踪观察股和持仓保护。"
+                : plan
+                  ? "本轮暂无达标买点，先观察"
+                  : "点「重新分析」查看股票池和持仓"
         }}</b>
       </div>
 
@@ -241,7 +293,18 @@ const tagTone = (label: string, hasBuy: boolean) =>
         <span
           >已投入持仓成本 <b>¥{{ fmt(allocation.invested) }}</b></span
         >
+        <ElButton link type="primary" @click="emit('go', '我的账户')"
+          >核对现金</ElButton
+        >
       </div>
+      <small
+        v-if="
+          !needsCash && Number(view.account.cash) < Number(allocation.allowance)
+        "
+        class="cash-note"
+      >
+        已登记现金不足一份，按实际余额计算。余额有变动时请到「我的账户」核对。
+      </small>
       <form
         v-if="editingCash && needsCash"
         class="cash-form"
@@ -274,11 +337,7 @@ const tagTone = (label: string, hasBuy: boolean) =>
         <span
           >{{ p.name }} · 保护线 <b>¥{{ fmt(p.stop!) }}</b></span
         >
-        <small v-if="p.actualQty"
-          >跌至该线约亏 ¥{{
-            fmt(cashAtRisk(p.high, p.stop, p.actualQty)!)
-          }}（未含费）</small
-        >
+        <small v-if="p.actualQty">跌至该线{{ loss(p) }}（含买卖费用）</small>
       </div>
     </div>
 
@@ -303,41 +362,13 @@ const tagTone = (label: string, hasBuy: boolean) =>
         tabindex="0"
         @click="emit('stock', row.code)"
         @keydown.enter="emit('stock', row.code)"
+        @keydown.space.prevent="emit('stock', row.code)"
       >
         <div class="plan-row-title">
           <strong>{{ row.name }}</strong>
           <small>{{ row.code }}</small>
         </div>
-        <span v-if="row.buy" class="plan-row-mid">
-          ¥{{ fmt(row.buy.low) }}–{{ fmt(row.buy.high) }} ·
-          <b>{{ auto && used ? 0 : row.buy.actualQty }} 股</b>
-        </span>
-        <ElTag
-          size="small"
-          effect="light"
-          :type="
-            tagTone(
-              row.buy
-                ? auto && used
-                  ? '本轮已登记'
-                  : planStatus(
-                      'buy',
-                      row.buy.basis,
-                      quote(row.code),
-                      mon.running,
-                    )
-                : row.review?.status || (mon.planning ? '分析中' : '待分析'),
-              !!row.buy,
-            )
-          "
-          >{{
-            row.buy
-              ? auto && used
-                ? "本轮已登记"
-                : planStatus("buy", row.buy.basis, quote(row.code), mon.running)
-              : row.review?.status || (mon.planning ? "分析中" : "待分析")
-          }}</ElTag
-        >
+        <TodayTradeLines :code="row.code" buy-only />
       </div>
     </div>
 
@@ -355,52 +386,18 @@ const tagTone = (label: string, hasBuy: boolean) =>
           tabindex="0"
           @click="emit('stock', p.code)"
           @keydown.enter="emit('stock', p.code)"
+          @keydown.space.prevent="emit('stock', p.code)"
         >
           <div class="plan-row-title">
             <strong>{{ p.name }}</strong>
             <small>{{ p.code }}</small>
           </div>
-          <span class="plan-row-mid"
-            >¥{{ fmt(p.low) }}–{{ fmt(p.high) }} ·
-            <b>{{ p.actualQty }} 股</b></span
-          >
+          <TodayTradeLines :code="p.code" buy-only />
         </div>
       </div>
     </template>
 
     <p v-if="plan?.marketWarning" class="note">{{ plan.marketWarning }}</p>
-
-    <div class="subhead">
-      <h3>我的持仓保护</h3>
-      <small>{{ held.length }} 只</small>
-    </div>
-    <p v-if="!held.length" class="empty-inline">
-      当前空仓，<ElButton link type="primary" @click="emit('go', '我的账户')"
-        >去录入持仓</ElButton
-      >
-    </p>
-    <div v-else class="item-list">
-      <div
-        v-for="{ h, p, stop, discipline } in held"
-        :key="h.code"
-        class="holding-row"
-        role="button"
-        tabindex="0"
-        @click="emit('stock', h.code)"
-        @keydown.enter="emit('stock', h.code)"
-      >
-        <div class="holding-row-top">
-          <div class="plan-row-title">
-            <strong>{{ p?.name || catalog[h.code] || h.code }}</strong>
-            <small>{{ h.shares }} 股（可卖 {{ h.available }}）</small>
-          </div>
-          <span class="holding-cta"
-            >{{ stop ? "保护线 ¥" + fmt(stop) : "看买卖价" }} ›</span
-          >
-        </div>
-        <small v-if="discipline" class="holding-note">{{ discipline }}</small>
-      </div>
-    </div>
 
     <ElCollapse v-if="plan"
       ><ElCollapseItem title="查看本轮分析依据">
@@ -422,12 +419,10 @@ const tagTone = (label: string, hasBuy: boolean) =>
         </p>
         <p v-for="{ h, p, band } in held" :key="h.code">
           <template v-if="p && band"
-            ><b>{{ p.name }}</b> · {{ p.reason }} ·
-            {{ p.observeOnly ? "观察" : "减仓参考" }} {{ fmt(band.low) }}–{{
-              fmt(band.high)
-            }}
-            元<span v-if="!p.observeOnly">
-              · {{ reduceQuantity(h.available) }} 股</span
+            ><b>{{ p.name }}</b> · {{ p.reason }}
+            <span v-if="!p.observeOnly">
+              · 减仓参考 {{ fmt(band.low) }}–{{ fmt(band.high) }} 元 ·
+              {{ reduceQuantity(h.available) }} 股</span
             ></template
           >
         </p>
@@ -436,6 +431,25 @@ const tagTone = (label: string, hasBuy: boolean) =>
   </section>
 </template>
 <style scoped>
+.cash-note,
+.research-links {
+  color: var(--muted);
+  font-size: 13px;
+}
+.research-links {
+  display: flex;
+  align-items: center;
+  gap: 8px 12px;
+  flex-wrap: wrap;
+  margin: 10px 0 14px;
+}
+.research-links .el-button {
+  margin: 0;
+}
+.cash-note {
+  display: block;
+  margin-top: 8px;
+}
 .market-pill {
   display: flex;
   align-items: center;
@@ -532,14 +546,6 @@ const tagTone = (label: string, hasBuy: boolean) =>
 .stock-link small {
   font-weight: 500;
   margin-left: 4px;
-}
-.price-pill {
-  padding: 3px 10px;
-  border-radius: 999px;
-  background: var(--accent-soft);
-  color: var(--accent);
-  font-weight: 660;
-  font-size: 14px;
 }
 .spotlight-grid {
   display: grid;
@@ -651,11 +657,6 @@ const tagTone = (label: string, hasBuy: boolean) =>
   font-size: 14px;
   color: var(--ink);
 }
-.plan-row-mid {
-  margin-left: auto;
-  font-size: 13px;
-  color: var(--ink-soft);
-}
 .holding-row {
   display: grid;
   gap: 5px;
@@ -671,10 +672,6 @@ const tagTone = (label: string, hasBuy: boolean) =>
   font-size: 13px;
   font-weight: 600;
   color: var(--accent);
-}
-.holding-note {
-  color: var(--muted);
-  line-height: 1.45;
 }
 .trade-plan p {
   margin: 6px 0;

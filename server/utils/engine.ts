@@ -1,6 +1,7 @@
+import { observeLab, labCodes } from "./strategy-lab";
 import { observePaper, paperCodes } from "#paper-tracking";
 import { exchangeOpen } from "./trading-calendar";
-import { tradingClock } from "#desk/trading-schedule";
+import { tradeSignalExpiry, tradingClock } from "#desk/trading-schedule";
 import { actionCue, marketOpen } from "../../shared/action-cue";
 import {
   claimPoolRetry,
@@ -8,9 +9,11 @@ import {
   PendingQuotes,
   type PoolRun,
 } from "./pool-recovery";
+import { currentPoolFeedback } from "./pool-feedback";
 import { poolDue } from "./pool-refresh";
 import { enqueueTradeAlert, notificationPreferences } from "./dichat";
-import { sellReferences } from "../../shared/stock-detail";
+import { riskAdjustedShares, protectionLine } from "../../shared/stock-risk";
+import { holdingProtection, sellReferences } from "../../shared/stock-detail";
 import { marks } from "./performance-marks";
 import { recordPriceAlerts } from "./stock-detail";
 import { currentPlan, generatePlan, planKey, reusablePlan } from "./daily-plan";
@@ -27,7 +30,8 @@ import {
   settledDay,
   db,
 } from "./storage";
-import { consult, type Choice } from "./agent";
+import { analysisProfile } from "#desk/codex";
+import { agentLabel, consult, type Choice } from "./agent";
 import { market, fresh, continuous } from "./market";
 import { capitalSplit, ledgerView, buyCapacity } from "../../shared/ledger";
 import { shDay, type Quote, type Book } from "../../shared/types";
@@ -113,8 +117,45 @@ export class Monitor {
   private next = 0;
   private polling = false;
   private pricingPaper = false;
+  private pricingLab = false;
+  private labWarning = "";
+  // 真实盯盘优先。已退出观察池的模拟持仓单独取价，不进入真实行情或通知。
+  private async trackLab(received: Quote[], epoch: number) {
+    if (this.pricingLab || !marketOpen(Date.now())) return;
+    this.pricingLab = true;
+    try {
+      const codes = new Set(received.map((q) => q.code));
+      const extra = labCodes().filter((code) => !codes.has(code));
+      const other = extra.length
+        ? await akshareQuotes(extra, false).catch(() => [])
+        : [];
+      const now = Date.now();
+      if (!this.running || this.epoch !== epoch || !marketOpen(now)) return;
+      const state = book(),
+        current = currentPlan();
+      if (state.settings.feed !== "akshare") return;
+      const plan =
+        current?.key === planKey(state, now) &&
+        !current.reviewWarning &&
+        !current.marketWarning
+          ? current
+          : null;
+      observeLab({
+        quotes: [...received, ...other],
+        book: state,
+        account: ledgerView(state.ledger, settledDay()),
+        plan,
+        now,
+      });
+      this.labWarning = extra.length > other.length ? "部分模拟行情暂缺" : "";
+    } catch {
+      this.labWarning = "模拟对照本轮未完成，等待下次行情";
+    } finally {
+      this.pricingLab = false;
+    }
+  }
   private calendarPending = false;
-  private replayed = false;
+  private replayed = "";
   lastGoodPoll = 0;
   private analyzing = false;
   private abort?: AbortController;
@@ -178,7 +219,7 @@ export class Monitor {
         this.planMessage = "预案已更新";
         if (refresh) {
           // 盘前/盘后也要为换入的新股更新一次图表行情。
-          this.replayed = false;
+          this.replayed = "";
           this.next = 0;
         }
       })
@@ -245,14 +286,22 @@ export class Monitor {
         this.calendarPending = false;
       }
       if (epoch !== this.epoch || !this.running) return;
+      // 按交易日区分盘前、午休和盘后缓存，避免次日仍停留在上一轮行情。
+      const phase =
+        clock.day +
+        (clock.minute >= 910
+          ? "/close"
+          : clock.minute >= 690
+            ? "/lunch"
+            : "/before");
       if (
         !open ||
-        (!clock.session && (this.replayed || s.feed !== "akshare"))
+        (!clock.session && (this.replayed === phase || s.feed !== "akshare"))
       ) {
         this.next = Date.now() + 15000;
         return;
       }
-      if (!clock.session) this.replayed = true;
+      if (!clock.session) this.replayed = phase;
     }
     if (s.feed === "akshare" && clock.session) {
       this.requestDailyPool();
@@ -290,16 +339,18 @@ export class Monitor {
     }
     const codes = [
       ...new Set([
+        ...ledgerView(b.ledger, settledDay()).positions.map((p) => p.code),
         ...(s.feed === "akshare"
           ? (currentPlan()?.buys || []).map((p) => p.code)
           : []),
         ...b.pool.map((p) => p.code),
-        ...ledgerView(b.ledger, settledDay()).positions.map((p) => p.code),
         ...(s.autoPool && s.feed !== "akshare" ? s.universe : []),
       ]),
     ];
     const tracked = s.feed === "demo" ? [] : paperCodes();
     const extra = tracked.filter((code) => !codes.includes(code));
+    if (!codes.length && s.feed === "akshare" && clock.session)
+      void this.trackLab([], epoch);
     if (!codes.length && !extra.length) {
       this.message = "请先添加股票或开启自动选股";
       return;
@@ -339,6 +390,7 @@ export class Monitor {
         received.every(
           (q) =>
             !q.warnings.length &&
+            (!research || q.indicatorDay != null) &&
             Date.now() - Date.parse(q.at) >= 0 &&
             Date.now() - Date.parse(q.at) <= (research ? 360000 : 60000),
         )
@@ -356,7 +408,7 @@ export class Monitor {
           received,
           plan?.key === planKey(book()) ? plan?.buys[0] : undefined,
         );
-        if (tradingClock().session && marketOpen(Date.now())) {
+        if (marketOpen(Date.now())) {
           const state = book(),
             account = ledgerView(state.ledger, settledDay());
           const view = this.view(state, account);
@@ -374,13 +426,9 @@ export class Monitor {
               cue.side === "买入"
                 ? plan?.buys.find((x) => x.code === q.code)?.stop
                 : q.protectionQty
-                  ? sellReferences(
-                      state.ledger,
-                      q,
-                      marks(q.code),
-                      account.positions.find((x) => x.code === q.code)
-                        ?.available || 0,
-                    ).find((x) => x.reached)?.target
+                  ? q.protectionLevels?.find(
+                      (level) => level.qty > 0 && q.price <= level.price,
+                    )?.price
                   : q.holdingStops?.[0];
             enqueueTradeAlert(
               {
@@ -415,6 +463,7 @@ export class Monitor {
             );
           }
         }
+        if (clock.session) void this.trackLab(received, epoch);
         this.message = continuous()
           ? "盘中研究 · 等待已收盘的 5 分钟 K 线"
           : "非连续竞价时段 · 最近交易日回看";
@@ -439,6 +488,10 @@ export class Monitor {
       if (epoch === this.epoch) {
         this.message = e instanceof Error ? e.message : "行情连接失败";
         this.quotes = [];
+        if (!clock.session && research) {
+          this.replayed = "";
+          this.next = Date.now() + 300000;
+        }
         if (book().ideas.some((i) => i.status === "有效")) update(expire);
       }
     } finally {
@@ -471,6 +524,7 @@ export class Monitor {
     );
     if (!actionable.length) return;
     this.analyzing = true;
+    const profile = analysisProfile(s.codex);
     this.abort = new AbortController();
     try {
       const choices: Choice[] =
@@ -501,6 +555,9 @@ export class Monitor {
                 })),
               },
               this.abort.signal,
+              false,
+              false,
+              profile,
             )
           : actionable.map((x) => ({
               code: x.q.code,
@@ -545,7 +602,8 @@ export class Monitor {
             ((ch.action === "buy" || ch.action === "add") && !a.buy)
           )
             continue;
-          const origin = s.analyst === "codex" ? "Codex" : "规则演示";
+          const origin =
+            s.analyst === "codex" ? agentLabel(profile) : "规则演示";
           if (ch.action === "add") {
             if (
               state.pool.some((x) => x.code === q.code) ||
@@ -555,7 +613,7 @@ export class Monitor {
             state.pool.push({
               code: q.code,
               name: q.name,
-              source: origin,
+              source: s.analyst === "codex" ? "Codex" : "规则演示",
               at,
               price: q.price,
               reason: ch.reason,
@@ -614,11 +672,22 @@ export class Monitor {
             : ch.action === "buy"
               ? buyCapacity(remaining, q.code, high, marks, limits)
               : (pos?.available ?? 0);
+          const stop = q.atr
+            ? protectionLine(
+                ch.action === "buy" ? high : Number(pos?.cost || 0),
+                q.atr,
+              )
+            : null;
+          if (ch.action === "buy") qty = riskAdjustedShares(qty, high, stop, s);
           if (ch.action === "buy" && !qty) continue;
           if (ch.action === "sell" && qty >= 200)
             qty = Math.floor(qty / 200) * 100;
           const ideaId = randomUUID();
-          const expires = now + 300000;
+          const expires =
+            s.feed === "live"
+              ? tradeSignalExpiry(Date.parse(q.at), now + 300000)
+              : now + 300000;
+          if (expires <= now) continue;
           state.ideas.push({
             id: ideaId,
             code: q.code,
@@ -657,17 +726,7 @@ export class Monitor {
                 qty,
                 at: q.at,
                 current: q.price,
-                line:
-                  q.atr != null
-                    ? Number(
-                        (
-                          (ch.action === "buy"
-                            ? high
-                            : Number(pos?.cost || 0)) -
-                          2 * q.atr
-                        ).toFixed(2),
-                      )
-                    : null,
+                line: stop,
                 expires,
               },
               {
@@ -734,32 +793,29 @@ export class Monitor {
       const held = account.positions.find((p) => p.code === q.code);
       if (b.settings.feed !== "akshare" || !held) return q;
       const exits = sellReferences(b.ledger, q, marks(q.code), held.available);
-      const holdingStops = [
-        ...new Set(
-          exits.map((x) => x.nextLine).filter((p): p is number => p != null),
-        ),
-      ].sort((a, b) => b - a);
-      return {
-        ...q,
-        holdingStops,
-        protectionQty: exits.reduce(
-          (n, x) => n + (x.reached ? x.tradable : 0),
-          0,
-        ),
-      };
+      return { ...q, ...holdingProtection(exits) };
     });
+    const poolRefreshStatus = get("poolRefreshStatus");
     return {
-      poolRefreshStatus: get("poolRefreshStatus"),
+      poolRefreshStatus,
+      poolRefreshFeedback: this.refreshingPool
+        ? null
+        : currentPoolFeedback(poolRefreshStatus),
       scanMessage: this.scanMessage,
       plan: currentPlan()?.key === planKey(b) ? currentPlan() : null,
       planning: this.planning,
       refreshingPool: this.refreshingPool,
       planMessage: this.planMessage,
+      labWarning: this.labWarning,
       running: this.running,
       analyzing: this.analyzing,
       quotes,
       message: this.message,
+      lastGoodPoll: this.lastGoodPoll,
       lastPoll: this.lastPoll,
+      missingCodes: [...watch].filter(
+        (code) => !quotes.some((q) => q.code === code && !q.warnings.length),
+      ),
       lastAnalysis: this.lastAnalysis,
     };
   }

@@ -2,7 +2,10 @@ import { Decimal } from "decimal.js";
 import { db } from "#desk/database";
 import { shDay, type Account, type Entry, type Quote } from "#desk/types";
 import { ledgerView } from "#desk/ledger";
+import { tradeFee as paperFee } from "#desk/trade-fees";
 import { tradingClock } from "#desk/trading-schedule";
+
+export { paperFee };
 
 export type TradeSnapshot = {
   side: "买入" | "卖出";
@@ -114,12 +117,6 @@ export function paperCodes() {
         ),
     ),
   ];
-}
-export function paperFee(gross: Decimal, sell: boolean) {
-  return Decimal.max(5, gross.mul("0.00025"))
-    .plus(gross.mul("0.00001"))
-    .plus(sell ? gross.mul("0.0005") : 0)
-    .toDecimalPlaces(2);
 }
 function match(s: Seed, r: Record<string, unknown>, q: Quote, now: number) {
   const a = JSON.parse(String(r.snapshot)) as Recorded,

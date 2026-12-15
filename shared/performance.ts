@@ -75,7 +75,7 @@ export function performance(
       continue;
     }
     if (
-      !sameDay.length &&
+      !sameDay.some((e) => e.type === "fill") &&
       ![...qty.keys()].some((code) => history[code]?.[day])
     )
       continue;

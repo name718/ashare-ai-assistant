@@ -113,6 +113,6 @@ export function accountPerformance(b: Book) {
       b.settings.feed === "demo" ? [] : indexHistory(),
       cutoff,
     ),
-    stats: closedTradeStats(b.ledger),
+    stats: closedTradeStats(b.ledger, cutoff, shDay()),
   };
 }

@@ -3,7 +3,8 @@ import { tradingClock } from "#desk/trading-schedule";
 import { get, put, book, update, audit, transaction } from "./storage";
 import { enqueueSignal } from "./dichat";
 
-export type PoolRun = "手动" | "自动" | "补刷";
+import type { PoolRun } from "#desk/pool-feedback";
+export type { PoolRun } from "#desk/pool-feedback";
 export class PendingQuotes extends Error {}
 type Retry = {
   day: string;

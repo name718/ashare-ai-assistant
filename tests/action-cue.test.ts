@@ -16,6 +16,9 @@ function fixture(): Parameters<typeof actionCue>[0] {
     basis,
     previousDay: basis.day,
     price: 5.01,
+    ma: 4.9,
+    atr: 0.1,
+    dailyAmount: 200_000_000,
     warnings: [],
     bars: [{ t: "2026-12-10 10:05:00", v: 100, c: 5.01 }],
     indicatorDay: "2026-12-10",
@@ -73,6 +76,17 @@ test("持仓触线优先，股数不超过可卖数量，弱市仍可减仓", ()
   desk.account.positions[0]!.available = 0;
   assert.equal(actionCue(desk, code, now).side, undefined);
   assert.match(holdingDiscipline(5.12, 4.93, 100), /3.9%/);
+});
+test("当日指标不再达标、行情到期或监控时段结束均不提示已确认买入", () => {
+  const desk = fixture();
+  const q = desk.monitor.quotes[0]!;
+  q.dailyAmount = 42;
+  assert.match(actionCue(desk, code, now).text, /日成交额不足/);
+  q.dailyAmount = 200_000_000;
+  assert.ok(!actionCue(desk, code, now + 360000).ready);
+  q.at = "2026-12-10T14:55:00+08:00";
+  q.bars[0]!.t = "2026-12-10 14:55:00";
+  assert.ok(!actionCue(desk, code, Date.parse(q.at)).ready);
 });
 test("除权缺口只在真实估值中保留，ATR仅使用同一复权基准", () => {
   const bar = (i: number, c: number) => ({

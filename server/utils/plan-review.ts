@@ -1,3 +1,4 @@
+import type { CodexProfile } from "#desk/codex";
 import { agentLabel, consult, type Choice } from "#svc/agent";
 
 type Signal = {
@@ -6,6 +7,7 @@ type Signal = {
   inPool: boolean;
   affordable: boolean | null;
   restriction: string;
+  observationOnly?: boolean;
   intel?: { block: string; sources: { id: string }[] };
 };
 type Decision = Pick<Choice, "code" | "reason" | "action" | "review">;
@@ -18,7 +20,7 @@ function describeFailure(error: unknown, signal: AbortSignal) {
     return "复核超时";
   if (
     error instanceof Error &&
-    /登录已失效|使用额度或请求频率已达上限|无法启动本机|缺少服务地址|模型服务请求失败/.test(
+    /登录已失效|使用额度或请求频率已达上限|无法启动本机|CLI 不支持|缺少服务地址|模型服务请求失败/.test(
       error.message,
     )
   )
@@ -31,6 +33,7 @@ export async function reviewPlan<T extends Signal>(
   current: () => boolean,
   progress: (message: string) => void,
   run = consult,
+  profile?: CodexProfile,
 ) {
   // 持仓即使不能加仓，也必须复核卖出。硬条件未过的新候选无需交给模型。
   const targets = signals
@@ -38,7 +41,10 @@ export async function reviewPlan<T extends Signal>(
       (e) =>
         e.side === "sell" ||
         e.inPool ||
-        (e.affordable && !e.restriction && !e.intel?.block),
+        (e.affordable &&
+          (!e.restriction ||
+            (e.observationOnly && e.restriction === "大盘偏弱")) &&
+          !e.intel?.block),
     )
     .sort((a, b) => Number(b.side === "sell") - Number(a.side === "sell"));
   const batches: T[][] = [];
@@ -50,9 +56,9 @@ export async function reviewPlan<T extends Signal>(
     complete = 0,
     missing = 0,
     problem = "";
-  const label = agentLabel();
+  const label = agentLabel(profile);
   const task =
-    "按优先级逐只返回一个条件预案。池内及新候选评估买入，持仓评估卖出，池内持仓可加仓。buy 用 buyRange，sell 用 range，均待收线确认。restriction 非空或 affordable 不为 true 时不得买入。每个文字字段用一句短话，勿自创数字。";
+    "按优先级逐只返回一个条件预案。池内及新候选评估买入，持仓评估卖出，池内持仓可加仓。buy 用 buyRange，sell 用 range，均待收线确认。restriction 非空或 affordable 不为 true 时不得买入。observationOnly 为 true 时只允许 hold，独立判断个股事件、行业和持仓风险，factor 表示大盘恢复后仍需遵守的上限，不因大盘偏弱这一项单独否决观察。每个文字字段用一句短话，勿自创数字。";
   async function worker() {
     while (next < batches.length && current()) {
       const index = next++,
@@ -68,6 +74,7 @@ export async function reviewPlan<T extends Signal>(
             signal,
             false,
             true,
+            profile,
           );
         } catch (e) {
           failure = describeFailure(e, signal);
@@ -137,6 +144,7 @@ export async function reviewPlan<T extends Signal>(
           deadline,
           false,
           true,
+          profile,
         );
         const buys = ranked.filter((c) => c.action === "buy");
         if (buys.length === 1) {

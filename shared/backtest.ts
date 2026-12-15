@@ -2,6 +2,7 @@ import { Decimal } from "decimal.js";
 import { referenceBand } from "#desk/daily-plan";
 import { wilderAtrSeries } from "#desk/indicators";
 import { affordableShares } from "#desk/ledger";
+import { tradeFee } from "#desk/trade-fees";
 import type { Candle } from "#desk/types";
 
 export type BacktestBar = Candle & { day: string };
@@ -56,13 +57,6 @@ export type BacktestSummary = {
   totalFees: number;
   trades: BacktestTrade[];
 };
-
-function tradeFee(gross: Decimal, sell: boolean) {
-  return Decimal.max(5, gross.mul("0.00025"))
-    .plus(gross.mul("0.00001"))
-    .plus(sell ? gross.mul("0.0005") : 0)
-    .toDP(2, Decimal.ROUND_HALF_UP);
-}
 
 function stopLevel(price: number, atr: number, multiple: number) {
   if (!(price > 0 && atr > 0 && multiple > 0)) return null;
@@ -201,6 +195,7 @@ export function runBacktest(
       const row = prepared?.byDay.get(today.day);
       if (!row || pos.buyDay >= today.day) continue;
       const bar = row.bar;
+      if (bar.v <= 0 || bar.l >= bar.h) continue;
       let fillPrice: number | null = null;
       if (pos.timeStopDue || bar.o <= pos.stop) fillPrice = bar.o;
       else if (bar.l <= pos.stop) fillPrice = pos.stop;
@@ -279,6 +274,7 @@ export function runBacktest(
         if (maxGapPct != null && row.bar.o > prevBar.c * (1 + maxGapPct / 100))
           continue;
         // Must actually trade inside the buy reference band (no chasing gap above band.high).
+        if (row.bar.v <= 0 || row.bar.l >= row.bar.h) continue;
         const triggered =
           (row.bar.o >= band.low && row.bar.o <= band.high) ||
           (row.bar.o < band.low && row.bar.h >= band.low);
@@ -303,13 +299,16 @@ export function runBacktest(
       let boughtToday = 0;
       for (const c of candidates) {
         if (boughtToday >= maxNewBuysPerDay) break;
+        // 只使用当天实际覆盖的参考区间，盘中刚触及下沿时不能假定更高价成交。
+        const upper = Math.min(c.bar.h, c.band.high);
         const fillPrice =
           c.bar.o >= c.band.low && c.bar.o <= c.band.high
             ? c.bar.o
             : new Decimal(c.band.low)
-                .plus(new Decimal(c.band.high).minus(c.band.low).times("0.5"))
-                .toDP(2)
+                .plus(new Decimal(upper).minus(c.band.low).times("0.5"))
+                .toDP(2, Decimal.ROUND_DOWN)
                 .toNumber();
+        if (fillPrice < c.bar.l || fillPrice > c.bar.h) continue;
         const stop = stopLevel(fillPrice, c.prevAtr, atrMultiple);
         if (stop == null || stop >= fillPrice) continue;
 

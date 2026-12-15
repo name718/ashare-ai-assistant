@@ -23,7 +23,7 @@ const dailyRequests = new Map<
     job: Promise<{ raw: Candle[]; adjusted: Candle[]; source?: DailySource }>;
   }
 >();
-function loadDaily(
+export function loadDaily(
   code: string,
   through: string,
   asOf: string,
@@ -97,8 +97,7 @@ export async function akshareQuotes(
   withSpot = false,
   retryIncomplete = false,
 ): Promise<Quote[]> {
-  const found: Quote[] = [],
-    failed: string[] = [];
+  const found: Quote[] = [];
   async function load(code: string) {
     try {
       const { stdout } = await run(
@@ -113,6 +112,7 @@ export async function akshareQuotes(
       const raw = JSON.parse(stdout) as {
         bars: Candle[];
         provider: string;
+        delayed?: boolean;
         spot?: { t: string; price: number; provider?: string };
       };
       const history = closedSessionBars(raw.bars);
@@ -169,16 +169,21 @@ export async function akshareQuotes(
         (b) => b.t.slice(0, 10) === last.t.slice(0, 10),
       );
       const at = new Date(last.t.replace(" ", "T") + "+08:00").toISOString();
-      const spotAt =
-        raw.spot && raw.spot.price > 0 && raw.spot.t.length >= 16
-          ? new Date(raw.spot.t.replace(" ", "T") + "+08:00").toISOString()
-          : undefined;
+      const spotTime =
+        raw.spot &&
+        Number.isFinite(raw.spot.price) &&
+        raw.spot.price > 0 &&
+        typeof raw.spot.t === "string"
+          ? Date.parse(raw.spot.t.replace(" ", "T") + "+08:00")
+          : NaN;
+      const spotAt = Number.isFinite(spotTime)
+        ? new Date(spotTime).toISOString()
+        : undefined;
       const useSpot =
         !!spotAt &&
-        Number.isFinite(Date.parse(spotAt)) &&
         spotAt >= at &&
-        Date.parse(spotAt) <= Date.now() &&
-        Date.now() - Date.parse(spotAt) <= 90000 &&
+        spotTime <= Date.now() &&
+        Date.now() - spotTime <= 90000 &&
         raw.spot!.t.slice(0, 10) === quoteDay;
       const q: Quote = {
         code,
@@ -202,7 +207,9 @@ export async function akshareQuotes(
         relative: null,
         industry: "",
         news: [],
-        warnings: [],
+        warnings: raw.delayed
+          ? ["5 分钟收线延迟或无成交，已暂停这只股票的买卖提醒"]
+          : [],
         barSource: raw.provider,
         basis,
         dailySource: basis ? saved[basis.day]?.dailySource : undefined,
@@ -214,12 +221,13 @@ export async function akshareQuotes(
           .sort()
           .at(-1),
       };
-      if (cache.size >= 180 && !cache.has(code))
-        cache.delete(cache.keys().next().value!);
-      cache.set(code, q);
+      if (!raw.delayed) {
+        if (cache.size >= 180 && !cache.has(code))
+          cache.delete(cache.keys().next().value!);
+        cache.set(code, q);
+      }
       return q;
     } catch {
-      failed.push(code);
       const old = cache.get(code);
       if (old)
         return { ...old, warnings: ["刷新失败，显示上次成功取得的 K 线"] };
@@ -233,10 +241,5 @@ export async function akshareQuotes(
     throw new Error(
       "AKShare 未取得已收盘的 5 分钟 K 线，请检查网络、上游服务或 Python 环境。",
     );
-  if (failed.length)
-    found[0] = {
-      ...found[0]!,
-      warnings: [...found[0]!.warnings, "未成功更新：" + failed.join("、")],
-    };
   return found;
 }

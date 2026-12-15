@@ -1,4 +1,10 @@
 import { finishPool, PendingQuotes, type PoolRun } from "./pool-recovery";
+import type { PoolRefreshFeedback } from "#desk/pool-feedback";
+import {
+  newCandidateFeedback,
+  poolStatusTime,
+  savePoolFeedback,
+} from "./pool-feedback";
 import { rotatePool, type PoolAssessment } from "./pool-refresh";
 import { latestClosedDay } from "./trading-calendar";
 import { refreshIndex } from "./index-history";
@@ -6,11 +12,19 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { resolve } from "node:path";
 import { z } from "zod";
-import { protectionLine, stockBuyGate } from "../../shared/stock-risk";
+import {
+  protectionLine,
+  riskAdjustedShares,
+  stockIndividualGate,
+} from "../../shared/stock-risk";
+import { cappedFactor, marketRegime } from "#desk/market-regime";
+import { archivePicks } from "./pick-tracking";
+import type { PickSnapshot } from "#desk/pick-tracking";
 import { researchSignals } from "../../shared/akshare";
 import { akshareQuotes } from "./akshare";
 import { enrichSourceExcerpts, loadIntel, reviewInputs } from "./intelligence";
 import { reviewPlan } from "#svc/plan-review";
+import { analysisProfile } from "#desk/codex";
 import { agentLabel, type Choice } from "./agent";
 import { audit, book, get, put, update, settledDay } from "./storage";
 import {
@@ -79,8 +93,13 @@ export function reusablePlan(b: Book) {
 export function planKey(b: Book, now = Date.now()) {
   const d = new Date(now + 28800000);
   return JSON.stringify([
-    "review-v6",
-    agentLabel(),
+    "review-v8",
+    b.settings.riskLimit,
+    agentLabel(
+      b.settings.analyst === "codex"
+        ? analysisProfile(b.settings.codex, now)
+        : undefined,
+    ),
     process.env.ASHARE_AGENT_MODEL,
     shDay(now),
     d.getUTCHours() >= 15 ? "close" : "day",
@@ -112,6 +131,7 @@ export async function generatePlan(
 ) {
   const b = book(),
     s = b.settings,
+    profile = analysisProfile(s.codex),
     key = planKey(b);
   if (!force && reusablePlan(b)) return;
   const account = ledgerView(b.ledger, settledDay());
@@ -221,6 +241,18 @@ export async function generatePlan(
       .filter((q) => !q.warnings.some((w) => w.includes("刷新失败")))
       .map((q) => [q.code, q.price]),
   );
+  const capacity = (
+    code: string,
+    high: number,
+    stop: number | null,
+    factor: 0 | 0.5 | 1 = 1,
+  ) =>
+    riskAdjustedShares(
+      buyCapacity(planningAccount, code, high, marks, s, factor),
+      high,
+      stop,
+      s,
+    );
   const latestBasis = quotes
     .map((q) => q.basis?.day || "")
     .sort()
@@ -235,6 +267,8 @@ export async function generatePlan(
     (!latestBasis || latestIndex.day === latestBasis)
       ? latestIndex
       : undefined;
+  const regime = marketRegime(marketTrend);
+  const weakMarket = regime.deviation !== null && regime.factor === 0;
   const evidence = quotes.flatMap((q) => {
     const basis = q.basis,
       owned = holdings.includes(q.code);
@@ -254,9 +288,21 @@ export async function generatePlan(
       signal.price > signal.level;
     const buyRange = referenceBand(basis, "buy");
     const protection = q.atr ? protectionLine(buyRange.high, q.atr) : null;
-    const restriction =
+    const maxShares = buyCapacity(
+      planningAccount,
+      q.code,
+      buyRange.high,
+      marks,
+      s,
+    );
+    const riskLimited =
+      protection != null &&
+      maxShares > 0 &&
+      riskAdjustedShares(maxShares, buyRange.high, protection, s) === 0;
+    // 先查个股本身，不能用“大盘偏弱”覆盖已有的流动性、价格或资金问题。
+    const individual =
       market.excluded[q.code] ||
-      stockBuyGate(
+      stockIndividualGate(
         marketTrend,
         basis.day,
         basis.close,
@@ -265,20 +311,31 @@ export async function generatePlan(
         q.dailyAmount,
         q.mom20,
       ) ||
-      (protection == null ? "保护价不可用" : "");
+      (protection == null
+        ? "保护价不可用"
+        : riskLimited
+          ? "一手风险超过单笔上限"
+          : "");
+    const restriction =
+      individual ||
+      (regime.deviation === null
+        ? "大盘数据待更新"
+        : weakMarket
+          ? "大盘偏弱"
+          : "");
     const budgetKnown =
       s.budgetMode === "auto" ||
       s.budgetMode === "simple" ||
       holdings.every((c) => (marks[c] ?? 0) > 0);
-    const affordable = budgetKnown
-      ? buyCapacity(planningAccount, q.code, buyRange.high, marks, s) > 0
-      : null;
+    const affordable = budgetKnown ? maxShares > 0 && !riskLimited : null;
     return [
       {
         code: q.code,
         name: pool.get(q.code)?.name ?? candidate?.name ?? q.name,
         inPool: pool.has(q.code),
         breakout,
+        observationOnly:
+          !owned && weakMarket && !individual && affordable === true,
         restriction,
         protection,
         buyRange,
@@ -299,14 +356,20 @@ export async function generatePlan(
     ...new Set([...holdings, ...evidence.map((e) => e.code)]),
   ];
   if (s.analyst === "codex") progress("正在核对近期公告、行业与估值");
-  const intel = s.analyst === "codex" ? await loadIntel(intelCodes) : new Map();
+  const intel =
+    s.analyst === "codex" || weakMarket
+      ? await loadIntel(intelCodes)
+      : new Map();
   const inputs = new Map(
     evidence.map((e) => [e.code, reviewInputs(e.code, intel, holdings)]),
   );
   if (s.analyst === "codex") {
     const deepTargets = evidence
       .filter(
-        (e) => !e.restriction && e.affordable && !inputs.get(e.code)?.block,
+        (e) =>
+          (!e.restriction || e.observationOnly) &&
+          e.affordable &&
+          !inputs.get(e.code)?.block,
       )
       .slice(0, 6);
     if (deepTargets.length) {
@@ -364,6 +427,8 @@ export async function generatePlan(
       },
       current,
       progress,
+      undefined,
+      profile,
     );
     choices = reviewed.choices;
     reviewWarning = reviewed.warning;
@@ -385,7 +450,9 @@ export async function generatePlan(
               : "观察前一交易日低点是否失守",
     }));
   if (!current() || planKey(book()) !== key) return;
+  const maxBuys = s.budgetMode === "auto" ? 1 : 3;
   const buys: PlanStock[] = [],
+    baselineBuys: PlanStock[] = [],
     held: PlanStock[] = [];
   const reservedIndustries: string[] = [];
   for (const ch of choices) {
@@ -467,29 +534,36 @@ export async function generatePlan(
       !e.restriction &&
       e.protection != null &&
       ch.action === "buy" &&
-      (s.analyst !== "codex" ||
-        (review &&
-          review.factor > 0 &&
-          buyCapacity(
-            planningAccount,
-            e.code,
-            e.buyRange.high,
-            marks,
-            s,
-            review.factor,
-          ) > 0)) &&
-      buys.length < (s.budgetMode === "auto" ? 1 : 3) &&
-      !buys.some((p) => p.code === e.code)
+      (s.analyst !== "codex" || (review && review.factor > 0)) &&
+      capacity(e.code, e.buyRange.high, e.protection, review?.factor) > 0
     ) {
-      if (input) reservedIndustries.push(input.industry);
-      buys.push({
+      const row = {
         review,
         code: e.code,
         name: e.name,
         basis: e.basis,
         reason: ch.reason,
         stop: e.protection,
-      });
+      };
+      // 对照组保留按原资金上限可成交的预案，不能用新限额过滤对照组。
+      if (
+        baselineBuys.length < maxBuys &&
+        !baselineBuys.some((p) => p.code === e.code)
+      )
+        baselineBuys.push(row);
+      if (
+        buys.length >= maxBuys ||
+        buys.some((p) => p.code === e.code) ||
+        !capacity(
+          e.code,
+          e.buyRange.high,
+          e.protection,
+          cappedFactor(regime.factor, review?.factor),
+        )
+      )
+        continue;
+      if (input) reservedIndustries.push(input.industry);
+      buys.push({ ...row, marketFactor: regime.factor });
     }
   }
   for (const e of evidence.filter((x) => x.side === "sell")) {
@@ -507,15 +581,91 @@ export async function generatePlan(
       ...(ch?.action !== "sell" ? { observeOnly: true } : {}),
     });
   }
+  // 防守观察和模拟共用准入检查，任何一层不合格都不得从旁路产生真实买点。
+  const labCandidates: PlanStock[] = [];
+  const defenceCheck = new Map<string, { reason: string; pending: boolean }>();
+  for (const e of evidence) {
+    if (
+      e.side !== "buy" ||
+      !e.affordable ||
+      !e.protection ||
+      (e.restriction && !e.observationOnly)
+    )
+      continue;
+    const input = inputs.get(e.code)!;
+    const review = cards.get(e.code);
+    let factor = review?.factor ?? 1;
+    if (e.observationOnly) {
+      const unknown =
+        !input.annAvailable ||
+        input.industry === "未知" ||
+        portfolio.some((p) => p.industry === "未知");
+      const industryValue = portfolio
+        .filter((p) => p.industry === input.industry)
+        .reduce((sum, p) => sum + p.value, 0);
+      const room = Number(s.budget) * 0.4 - industryValue;
+      const sectorCap =
+        s.budgetMode !== "auto" || room >= ceiling
+          ? 1
+          : room >= ceiling * 0.5
+            ? 0.5
+            : 0;
+      factor = cappedFactor(factor, cappedFactor(input.cap, sectorCap));
+      const missingReview = s.analyst === "codex" && !review;
+      const reason = (() => {
+        if (unknown) return "公告或行业资料待核对";
+        if (input.block) return input.block;
+        if ((input.earnings?.profit ?? 0) < 0) return "近期利润为负";
+        if (missingReview) return "复核结论待确认";
+        if (!sectorCap) return "行业额度不足";
+        if (!factor) return review?.risk || "风险复核未通过";
+        if (
+          !capacity(e.code, e.buyRange.high, e.protection, factor) ||
+          !buyCapacity(account, e.code, e.buyRange.high, marks, s, factor)
+        )
+          return "核对现金和仓位后不足一手";
+      })();
+      if (reason) {
+        defenceCheck.set(e.code, {
+          reason,
+          pending: unknown || (missingReview && !input.block),
+        });
+        continue;
+      }
+    }
+    if (
+      s.analyst === "codex" &&
+      (!review ||
+        !factor ||
+        input.block ||
+        !input.annAvailable ||
+        input.industry === "未知" ||
+        portfolio.some((p) => p.industry === "未知"))
+    )
+      continue;
+    if (!capacity(e.code, e.buyRange.high, e.protection, factor)) continue;
+    labCandidates.push({
+      code: e.code,
+      name: e.name,
+      basis: e.basis,
+      stop: e.protection,
+      review,
+      observeOnly: true,
+      reason: e.observationOnly ? "收盘低于均线，仅防守观察" : "仅参与模拟对照",
+    });
+  }
+  const candidateCodes = new Set(labCandidates.map((p) => p.code));
   const plan = {
     key,
     generated: new Date(Date.now()).toISOString(),
-    analyst: s.analyst === "codex" ? agentLabel() : "研究规则",
+    analyst: s.analyst === "codex" ? agentLabel(profile) : "研究规则",
     scanned: market.scanned,
     mainboard: market.mainboard,
     eligible: market.eligible,
     buys,
     holdings: held,
+    labCandidates,
+    baselineBuys,
     marketWarning,
     reviewWarning,
     marketTrend,
@@ -571,7 +721,14 @@ export async function generatePlan(
       const score = e.snapshot?.score ?? market.scores[code];
       // 未核实的数据不能作为淘汰依据，也不允许新股绕过复核。
       if (e.affordable === false) {
-        assessments.push({ code, decision: "remove", reason: "预算不足一手" });
+        assessments.push({
+          code,
+          decision: "remove",
+          reason:
+            e.restriction === "一手风险超过单笔上限"
+              ? e.restriction
+              : "预算不足一手",
+        });
         continue;
       }
       if (
@@ -579,37 +736,63 @@ export async function generatePlan(
         ["日线样本不足", "成交额待核对", "大盘数据待更新"].includes(
           e.restriction,
         )
-      )
+      ) {
+        assessments.push({
+          code,
+          decision: "pending",
+          reason: e.affordable == null ? "预算待核对" : e.restriction,
+        });
         continue;
-      if (e.restriction) {
+      }
+      const defensive = e.observationOnly && candidateCodes.has(code);
+      const rejected = defenceCheck.get(code);
+      if (rejected) {
+        assessments.push({
+          code,
+          decision: rejected.pending ? "pending" : "remove",
+          reason: rejected.reason,
+        });
+        continue;
+      }
+      if (e.restriction && !defensive) {
         assessments.push({ code, decision: "remove", reason: e.restriction });
         continue;
       }
-      if (
-        score == null ||
-        !choice ||
-        (s.analyst === "codex" &&
-          (!review ||
-            !input?.annAvailable ||
-            !input.industry ||
-            input.industry === "未知" ||
-            portfolio.some((p) => p.industry === "未知")))
-      )
+      if (score == null) {
+        assessments.push({
+          code,
+          decision: "pending",
+          reason: "行情评分待核对",
+        });
         continue;
+      }
+      if (!choice || (s.analyst === "codex" && !review)) {
+        assessments.push({
+          code,
+          decision: "pending",
+          reason: input?.block ? "触发事件风险筛选" : "复核结论待确认",
+        });
+        continue;
+      }
+      if (
+        s.analyst === "codex" &&
+        (!input?.annAvailable ||
+          !input.industry ||
+          input.industry === "未知" ||
+          portfolio.some((p) => p.industry === "未知"))
+      ) {
+        assessments.push({
+          code,
+          decision: "pending",
+          reason: "公告或行业资料待核对",
+        });
+        continue;
+      }
       if (review?.factor === 0) {
         assessments.push({ code, decision: "remove", reason: review.risk });
         continue;
       }
-      if (
-        !buyCapacity(
-          planningAccount,
-          code,
-          e.buyRange.high,
-          marks,
-          s,
-          review?.factor ?? 1,
-        )
-      ) {
+      if (!capacity(code, e.buyRange.high, e.protection, review?.factor ?? 1)) {
         assessments.push({
           code,
           decision: "remove",
@@ -630,8 +813,11 @@ export async function generatePlan(
           price: e.basis.close,
           source: s.analyst === "codex" ? "Codex" : "研究规则",
           at: plan.generated,
-          reason: choice.reason,
-          watch: "等待五分钟收线确认买入观察区间",
+          ...(defensive ? { defensive: true } : {}),
+          reason: defensive ? "个股检查通过，收盘低于均线" : choice.reason,
+          watch: defensive
+            ? "仅跟踪，需大盘恢复并重新复核"
+            : "等待五分钟收线确认买入观察区间",
         },
       });
     }
@@ -639,6 +825,8 @@ export async function generatePlan(
   update((state) => {
     if (planKey(state) !== key) throw Error("账户或股票池已更新，请重试");
     if (refresh) {
+      const completedAt = new Date(Date.now());
+      let feedback: PoolRefreshFeedback | undefined;
       let summary =
         refresh +
         "刷新未完成，" +
@@ -650,6 +838,33 @@ export async function generatePlan(
         "，保留原名单";
       if (!unavailable) {
         const result = rotatePool(state.pool, holdings, s.poolCap, assessments);
+        const newCodes = shortlist
+          .filter((item) => !pool.has(item.code))
+          .map((item) => item.code);
+        feedback = {
+          run: refresh,
+          at: completedAt.toISOString(),
+          scanned: market.scanned,
+          mainboard: market.mainboard,
+          screened: market.eligible,
+          added: result.added.length,
+          removed: result.removed.length,
+          pendingExisting: result.pending.length,
+          defensiveCount: result.pool.filter(
+            (p) => p.defensive && !holdings.includes(p.code),
+          ).length,
+          market: marketTrend && {
+            day: marketTrend.day,
+            close: marketTrend.close,
+            ma: marketTrend.ma,
+          },
+          ...newCandidateFeedback(
+            newCodes,
+            assessments,
+            new Set(result.added.map((item) => item.code)),
+            s.analyst === "codex" ? new Set(cards.keys()) : undefined,
+          ),
+        };
         state.pool = result.pool;
         summary =
           (refresh === "补刷" ? "补刷" : refresh + "刷新") +
@@ -678,19 +893,108 @@ export async function generatePlan(
       const tracked = new Set([...state.pool.map((p) => p.code), ...holdings]);
       plan.buys = buys.filter((p) => tracked.has(p.code));
       plan.poolReviews = plan.poolReviews.filter((p) => tracked.has(p.code));
-      put(
-        "poolRefreshStatus",
-        new Date(Date.now()).toLocaleString("zh-CN", {
-          timeZone: "Asia/Shanghai",
-          hour12: false,
-        }) +
-          " · " +
-          summary,
-      );
+      const status = poolStatusTime(completedAt) + " · " + summary;
+      put("poolRefreshStatus", status);
+      if (feedback) savePoolFeedback(status, feedback);
       audit(
         state,
         "股票池 · " + summary + (unavailable ? " · " + unavailable : ""),
       );
+    }
+    const eligiblePool = new Set(state.pool.map((p) => p.code));
+    plan.baselineBuys = unavailable
+      ? []
+      : baselineBuys.filter(
+          (p) => eligiblePool.has(p.code) || holdings.includes(p.code),
+        );
+    plan.labCandidates = unavailable
+      ? []
+      : labCandidates.filter(
+          (p) =>
+            eligiblePool.has(p.code) &&
+            (!refresh ||
+              pool.get(p.code)?.source === "个人" ||
+              assessments.some(
+                (a) => a.code === p.code && a.decision === "eligible",
+              )),
+        );
+    if (!unavailable) {
+      const samples: PickSnapshot[] = [];
+      for (const e of evidence) {
+        if (e.side !== "buy") continue;
+        const quote = quotes.find((q) => q.code === e.code)!;
+        const choice = choices.find((c) => c.code === e.code);
+        const review = cards.get(e.code);
+        const watched = e.observationOnly && candidateCodes.has(e.code);
+        const admitted = state.pool.some((p) => p.code === e.code);
+        const selected = plan.buys.some((p) => p.code === e.code);
+        const assessment = assessments.find((a) => a.code === e.code);
+        // 硬规则和模型意见分别记录，不能把未送模型的股票算作 AI 否决。
+        if (!review && !assessment && !selected && !e.restriction) continue;
+        const group: PickSnapshot["group"] = watched
+          ? "弱市观察"
+          : review
+            ? `AI ${review.verdict}`
+            : assessment?.decision === "eligible" || selected
+              ? "规则通过"
+              : "规则筛除";
+        const blocker = () => {
+          if (selected) return;
+          if (e.affordable === false)
+            return e.restriction === "一手风险超过单笔上限"
+              ? e.restriction
+              : "预算不足一手";
+          if (review?.verdict === "否决") return "AI 否决";
+          if (assessment?.decision === "pending") return assessment.reason;
+          if (review?.factor === 0) return "复核未通过";
+          if (assessment?.decision === "remove") return assessment.reason;
+          if (assessment && !admitted) return "名额和排名";
+          const blocked = defenceCheck.get(e.code)?.reason || e.restriction;
+          if (blocked) return blocked;
+          if (
+            regime.factor === 0.5 &&
+            e.protection &&
+            !capacity(
+              e.code,
+              e.buyRange.high,
+              e.protection,
+              cappedFactor(regime.factor, review?.factor),
+            )
+          )
+            return "震荡减量后不足一手";
+        };
+        const blockedBy = blocker();
+        samples.push({
+          blockedBy,
+          code: e.code,
+          name: e.name,
+          at: plan.generated,
+          price: quote.price,
+          quoteAt: quote.at,
+          analyst: review ? plan.analyst : "研究规则",
+          group,
+          review: review && {
+            why: review.why,
+            risk: review.risk,
+            abandon: review.abandon,
+          },
+          decision: selected
+            ? "买入预案"
+            : watched
+              ? admitted
+                ? "防守观察"
+                : "未入池"
+              : admitted
+                ? "池内观察"
+                : "未入池",
+          signal: e.breakout ? "5 分钟突破" : "未见突破",
+          reason:
+            watched && admitted
+              ? "个股条件通过，等待大盘恢复再复核"
+              : blockedBy || choice?.reason || "本轮暂不纳入",
+        });
+      }
+      archivePicks(samples);
     }
     plan.key = planKey(state);
     put("dailyPlan", JSON.stringify(plan));

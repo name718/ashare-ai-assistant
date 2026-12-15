@@ -15,6 +15,7 @@ export type Fill = {
   fee: string;
   at: string;
   idea?: string;
+  alertId?: string;
 };
 export type Entry =
   | {
@@ -22,10 +23,12 @@ export type Entry =
       at: string;
       type: "account";
       cashOnly?: boolean;
+      cashDelta?: string;
       account: Account;
     }
   | { id: string; at: string; type: "fill"; fill: Fill; void?: boolean };
 export type PoolItem = {
+  defensive?: boolean;
   code: string;
   name: string;
   source: "个人" | "Codex" | "规则演示" | "研究规则";
@@ -64,6 +67,7 @@ export type Quote = {
   dailyAmount?: number;
   dailySource?: DailySource | "分钟汇总";
   holdingStops?: number[];
+  protectionLevels?: { price: number; qty: number }[];
   protectionQty?: number;
   indicatorDay?: string | null;
   basis?: SessionRange;
@@ -95,9 +99,11 @@ export type Idea = {
   source: string;
 };
 export type Settings = {
+  codex?: import("./codex").CodexConfig;
   hideReportAmounts?: boolean;
   budgetMode?: "auto" | "simple" | "custom";
   tradeAmount?: string;
+  riskLimit?: string;
   budget: string;
   single: string;
   perStock: string;

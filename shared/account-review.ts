@@ -3,7 +3,7 @@ import { ledgerView, tradeSecond } from "#desk/ledger";
 import { shDay, type Entry } from "#desk/types";
 import type { History } from "./performance";
 
-// 从最近一次账户校正或缺失收盘价后重设基准，外部资金变化不计入收益。
+// 非交易日的资金变化并到下个交易日。入金按期初、出金按期末处理。
 export function netHistory(
   entries: Entry[],
   history: History,
@@ -11,7 +11,8 @@ export function netHistory(
   since: string,
 ) {
   let curve: { day: string; account: number; index: number }[] = [],
-    initial = 0,
+    previousEquity = 0,
+    previousCash = new Decimal(0),
     market = 0,
     peak = 1,
     drawdown = 0;
@@ -23,9 +24,20 @@ export function netHistory(
     );
     if (!known.length) continue;
     const account = ledgerView(known);
-    const reset = known.some(
-      (e) => e.type === "account" && shDay(Date.parse(e.at)) > previousDay,
-    );
+    const interval = known.filter((e) => shDay(Date.parse(e.at)) > previousDay);
+    const reset = interval.some((e) => e.type === "account" && !e.cashOnly);
+    // 券商余额是绝对值。扣掉成交产生的现金流后，剩下的差额才是出入金。
+    let expectedCash = previousCash;
+    for (const entry of interval) {
+      if (entry.type !== "fill") continue;
+      const fill = entry.fill;
+      const gross = new Decimal(fill.price).times(fill.qty).toDP(2);
+      expectedCash = expectedCash
+        .plus(fill.side === "buy" ? gross.negated() : gross)
+        .minus(fill.fee);
+    }
+    previousCash = new Decimal(account.cash);
+    const external = previousCash.minus(expectedCash).toNumber();
     previousDay = row.day;
     let equity = Number(account.cash);
     for (const p of account.positions) {
@@ -38,16 +50,17 @@ export function netHistory(
     }
     if (reset || !Number.isFinite(equity) || equity <= 0) {
       curve = [];
-      initial = 0;
+      previousEquity = 0;
       drawdown = 0;
       peak = 1;
     }
     if (!Number.isFinite(equity) || equity <= 0) continue;
-    if (!initial) {
-      initial = equity;
-      market = row.close;
-    }
-    const nav = equity / initial;
+    if (!previousEquity) market = row.close;
+    const nav = previousEquity
+      ? (curve.at(-1)!.account * (equity - Math.min(0, external))) /
+        (previousEquity + Math.max(0, external))
+      : 1;
+    previousEquity = equity;
     peak = Math.max(peak, nav);
     drawdown = Math.max(drawdown, 100 * (1 - nav / peak));
     curve.push({ day: row.day, account: nav, index: row.close / market });
@@ -89,7 +102,7 @@ export function closedTradeStats(
     if (f.side === "buy") {
       lots.push({
         remaining: f.qty,
-        group: f.idea ? "linked" : "manual",
+        group: f.idea || f.alertId ? "linked" : "manual",
         pnl: new Decimal(f.price).times(-f.qty).minus(f.fee),
       });
       positions.set(f.code, lots);

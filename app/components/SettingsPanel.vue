@@ -33,7 +33,9 @@ const intervalChoices = computed(() =>
 cfg.hideReportAmounts ??= true;
 cfg.budgetMode ??= "custom";
 cfg.tradeAmount ??= cfg.single;
+const riskLimit = ref(cfg.riskLimit ?? "");
 async function save() {
+  cfg.riskLimit = riskLimit.value.trim() || undefined;
   cfg.universe = [...new Set(universe.value.split(/[,，\s]+/).filter(Boolean))];
   if (await send("settings", { settings: cfg, token: token.value })) {
     token.value = "";
@@ -81,6 +83,11 @@ async function test() {
 }
 </script>
 <template>
+  <CodexSettings
+    v-if="state?.codex"
+    :key="JSON.stringify(state.codex.config)"
+    :settings="state.codex"
+  />
   <NotificationSettings />
   <section class="card">
     <form @submit.prevent="save">
@@ -124,7 +131,7 @@ async function test() {
         ></label>
       </div>
       <p v-if="cfg.feed === 'akshare'" class="note">
-        仅在连续竞价时段（9:30–11:30、13:00–15:00）按所选 1 / 3 / 5 / 10 / 30
+        盯盘时段（9:30–11:30、13:00–14:55）按所选 1 / 3 / 5 / 10 / 30
         分钟刷新实时股价、持仓金额与每日盈亏；午休及休市自动切为低频缓存，不耗流量。选
         1–3 分钟时拉取 1 分钟实时参考价，买卖触发提醒仍以 5 分钟收线确认为准。
       </p>
@@ -158,6 +165,21 @@ async function test() {
           >单股仓位上限（元）<ElInput v-model="cfg.perStock" required
         /></label>
       </div>
+      <div class="fields">
+        <label
+          >单笔风险额度（元）<ElInput
+            v-model.trim="riskLimit"
+            inputmode="decimal"
+            :placeholder="
+              cfg.budgetMode === 'auto'
+                ? '自动 · 总预算的 1%'
+                : '选填，留空只按资金限制'
+            "
+        /></label>
+      </div>
+      <p class="note">
+        按买价上沿到保护线的价差和预估双边费用缩减股数。跳空或当天无法卖出时，实际亏损可能更大。
+      </p>
       <label
         ><ElSwitch
           v-model="cfg.hideReportAmounts"
@@ -196,11 +218,12 @@ async function test() {
         <ElButton type="primary" native-type="submit" :disabled="busy"
           >保存设置</ElButton
         ><ElButton
+          v-if="!state?.codex"
           :loading="testing"
           :disabled="busy || testing"
           @click="test"
           >{{
-            testing ? "正在测试 · " + elapsed + " 秒" : "测试 Codex 连接"
+            testing ? "正在测试 · " + elapsed + " 秒" : "测试分析器连接"
           }}</ElButton
         >
       </div>

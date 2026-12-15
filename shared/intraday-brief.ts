@@ -1,6 +1,6 @@
 import { actionCue } from "#desk/action-cue";
 import { shDay } from "#desk/types";
-import { tradingClock } from "#desk/trading-schedule";
+import { tradeSignalExpiry, tradingClock } from "#desk/trading-schedule";
 
 type Desk = Parameters<typeof actionCue>[0];
 const clock = (ms: number) =>
@@ -10,13 +10,11 @@ const clock = (ms: number) =>
 // quoted opportunity limits how long the entire queued snapshot can be sent.
 export function formatIntradayBrief(view: Desk, now = Date.now()) {
   const { book, account, monitor } = view,
-    { day, session } = tradingClock(now);
+    { day } = tradingClock(now);
   const live = book.settings.feed === "live",
     ttl = live ? 60000 : 360000;
-  let expires = Math.min(
-    now + ttl,
-    Date.parse(day + (session === "上午" ? "T11:30" : "T14:55") + ":00+08:00"),
-  );
+  let expires = tradeSignalExpiry(now, now + ttl);
+  if (!expires) return { expires: 0, text: "当前不在盯盘时段，等待下次开盘。" };
   const lines: string[] = [],
     waiting: string[] = [],
     limits: string[] = [];
@@ -38,7 +36,7 @@ export function formatIntradayBrief(view: Desk, now = Date.now()) {
       !Number.isFinite(at) ||
       shDay(at) !== day ||
       now < at ||
-      at + ttl <= now
+      tradeSignalExpiry(at, at + ttl) <= now
     ) {
       limits.push(code + " 行情待更新");
       continue;
@@ -62,7 +60,12 @@ export function formatIntradayBrief(view: Desk, now = Date.now()) {
       }
       continue;
     }
-    const cue = actionCue(view, code, now);
+    const cue = actionCue(
+      view,
+      code,
+      now,
+      book.settings.hideReportAmounts === false,
+    );
     if (cue.ready && cue.qty && cue.side) {
       expires = Math.min(expires, at + ttl);
       lines.push(

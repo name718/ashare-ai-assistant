@@ -1,10 +1,14 @@
 import { intradayBrief } from "./intraday-brief";
+import { refreshPickResults } from "./pick-tracking";
 import {
   alreadyQueued,
   deliverSignals,
   enqueueSignal,
   notificationState,
   notificationPreferences,
+  intradayReportId,
+  recordRecovery,
+  setCalendarStatus,
 } from "./dichat";
 import { get, put, book } from "./storage";
 import { enableMonitoring } from "./control";
@@ -28,8 +32,7 @@ let lastActiveBeat: number | undefined,
   resumeDay = "",
   briefBusy = false,
   briefRetry = 0;
-async function sendResumeBrief(day: string, session: string) {
-  const id = "report/" + day + "/intraday";
+async function sendResumeBrief(day: string, session: string, id: string) {
   if (
     !notificationPreferences().intraday ||
     briefBusy ||
@@ -55,7 +58,10 @@ async function sendResumeBrief(day: string, session: string) {
       briefRetry = Date.now() + 10000;
       return;
     }
-    enqueueSignal(id, brief.text, brief.expires);
+    const text = id.endsWith("/recovery")
+      ? brief.text.replace("盘中开机简报", "行情恢复后重新分析")
+      : brief.text;
+    enqueueSignal(id, text, brief.expires);
     put("jobStatus", day + " 盘中开机简报已生成");
   } catch {
     briefRetry = Date.now() + 60000;
@@ -111,6 +117,7 @@ export async function tradingHeartbeat() {
       prefs = notificationPreferences(),
       kinds = dueReports(now, prefs);
     if (!enabled()) {
+      setCalendarStatus(undefined);
       healthSession = "";
       lastActiveBeat = undefined;
       resumeDay = "";
@@ -124,22 +131,40 @@ export async function tradingHeartbeat() {
     lastActiveBeat = now;
     // Prime this month's calendar while online so brief outages do not disable alerts.
     const open = await exchangeOpen(now);
+    setCalendarStatus(open);
     if (!open) {
       healthSession = "";
+      if (
+        open == null &&
+        clock.session &&
+        prefs.health &&
+        monitor.running &&
+        enabled()
+      ) {
+        enqueueSignal(
+          "health/" + clock.day + "/calendar",
+          "**观市 · 交易日历待确认**\n暂时无法确认今天是否开市，盯盘检查已暂停。后台会自动重试。",
+          Date.now() + 300000,
+        );
+        await deliverSignals(false, false, true);
+      }
       return;
     }
     if (kinds.includes("morning") && !monitor.running) enableMonitoring();
     if (!monitor.running) return;
     monitor.requestDailyPool();
     monitor.requestPendingPool(now);
+    if (book().settings.feed === "akshare")
+      void refreshPickResults().catch(() =>
+        console.error("候选跟踪暂时无法更新"),
+      );
     if (clock.session) {
       // A late login during lunch can also miss the entire pre-market window.
-      if (
+      const onWake =
         resumeDay === clock.day ||
-        (prefs.morning && !alreadyQueued("report/" + clock.day + "/morning"))
-      ) {
-        void sendResumeBrief(clock.day, clock.session);
-      }
+        (prefs.morning && !alreadyQueued("report/" + clock.day + "/morning"));
+      const briefId = intradayReportId(clock.day, onWake, monitor.lastGoodPoll);
+      if (briefId) void sendResumeBrief(clock.day, clock.session, briefId);
       const key = clock.day + clock.session;
       if (key !== healthSession) {
         healthSession = key;
@@ -153,6 +178,8 @@ export async function tradingHeartbeat() {
         b.pool.length > 0 ||
         monitor.quotes.length > 0 ||
         ledgerView(b.ledger).positions.length > 0;
+      if (hasTargets && prefs.health && now - monitor.lastGoodPoll < 300000)
+        recordRecovery(clock.day, monitor.lastGoodPoll);
       if (
         prefs.health &&
         hasTargets &&

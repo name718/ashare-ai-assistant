@@ -5,6 +5,28 @@ const { state, send, busy, notice } = useDesk();
 const draft = reactive({ ...state.value!.notifications.settings });
 const version = ref(state.value!.notifications.version);
 const webhook = ref("");
+const testing = ref(false);
+const testResult = ref("");
+async function testConnection() {
+  if (testing.value || busy.value || webhook.value.trim()) return;
+  testing.value = true;
+  testResult.value = "";
+  try {
+    const result = await $fetch<{ status: string; reason: string }>(
+      "/api/notification-test",
+      { method: "POST", body: {}, retry: 0 },
+    );
+    testResult.value =
+      result.status === "已发送"
+        ? "滴聊已接收测试消息。"
+        : result.status + " · " + result.reason;
+  } catch (error: any) {
+    testResult.value =
+      error.data?.message || "测试结果待确认，请查看滴聊或通知记录。";
+  } finally {
+    testing.value = false;
+  }
+}
 const schedules = [
   {
     kind: "morning",
@@ -33,7 +55,7 @@ const signals = [
   { key: "buy", label: "买入提醒" },
   { key: "sell", label: "卖出提醒" },
   { key: "poolRetry", label: "股票池补刷完成通知" },
-  { key: "health", label: "行情连续中断提醒" },
+  { key: "health", label: "行情中断、恢复与日历异常提醒" },
 ] as const;
 async function save() {
   if (
@@ -45,6 +67,7 @@ async function save() {
   ) {
     version.value = state.value!.notifications.version;
     webhook.value = "";
+    testResult.value = "";
     notice.value = "盯盘通知设置已保存";
   }
 }
@@ -106,10 +129,24 @@ async function save() {
         /></label>
       </div>
       <div class="actions">
-        <ElButton native-type="submit" type="primary" :disabled="busy"
+        <ElButton
+          native-type="submit"
+          type="primary"
+          :disabled="busy || testing"
           >保存通知设置</ElButton
         >
+        <ElButton
+          native-type="button"
+          :disabled="
+            busy || !state!.notifications.configured || !!webhook.trim()
+          "
+          :loading="testing"
+          @click="testConnection"
+          >发送滴聊测试消息</ElButton
+        >
       </div>
+      <p v-if="webhook.trim()" class="note">保存新地址后可发送测试消息。</p>
+      <p v-else-if="testResult" class="note" role="status">{{ testResult }}</p>
     </form>
   </section>
 </template>

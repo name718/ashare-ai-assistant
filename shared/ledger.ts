@@ -24,7 +24,13 @@ export function ledgerView(
   )) {
     if (e.type === "fill" && e.void) continue;
     if (e.type === "account" && e.cashOnly) {
-      cash = new Decimal(e.account.cash);
+      // 出入金按增量回放，撤销较早的误录成交时仍保留真实转账。余额核对才使用绝对值。
+      cash =
+        e.cashDelta != null
+          ? cash.plus(e.cashDelta)
+          : new Decimal(e.account.cash);
+      if (cash.isNegative())
+        throw Error("回放到出金时余额不足，请先核对转账或成交");
       continue;
     }
     rollover(
@@ -140,37 +146,45 @@ export function buyCapacity(
   high: number,
   marks: Record<string, number>,
   limits: Settings,
-  factor: 0 | 0.5 | 1 = 1,
+  factor: 0 | 0.25 | 0.5 | 1 = 1,
 ) {
-  if (limits.budgetMode === "auto")
-    return affordableShares(
-      Decimal.min(
-        ac.cash,
-        capitalSplit(ac, limits.budget).remaining,
-        new Decimal(capitalSplit(ac, limits.budget).tranche).times(factor),
-      ),
-      high,
+  return affordableShares(buyingPower(ac, code, marks, limits, factor), high);
+}
+
+export function buyingPower(
+  ac: Account,
+  code: string,
+  marks: Record<string, number>,
+  limits: Settings,
+  factor: 0 | 0.25 | 0.5 | 1 = 1,
+) {
+  if (limits.budgetMode === "auto") {
+    const split = capitalSplit(ac, limits.budget);
+    return Decimal.min(
+      ac.cash,
+      split.remaining,
+      new Decimal(split.tranche).times(factor),
     );
+  }
   if (limits.budgetMode === "simple")
-    return affordableShares(
-      Decimal.min(ac.cash, new Decimal(simpleAmount(limits)).times(factor)),
-      high,
+    return Decimal.min(
+      ac.cash,
+      new Decimal(simpleAmount(limits)).times(factor),
     );
   let total = new Decimal(0),
     own = new Decimal(0);
   for (const p of ac.positions) {
     const mark = marks[p.code];
-    if (!mark || mark <= 0) return 0;
+    if (!mark || mark <= 0) return new Decimal(0);
     const val = new Decimal(mark).times(p.shares);
     total = total.plus(val);
     if (p.code === code) own = val;
   }
-  if (!(high > 0)) return 0;
   const room = Decimal.min(
     new Decimal(ac.cash),
     new Decimal(limits.single).times(factor),
     new Decimal(limits.budget).minus(total),
     new Decimal(limits.perStock).minus(own),
   );
-  return affordableShares(room, high);
+  return Decimal.max(0, room);
 }

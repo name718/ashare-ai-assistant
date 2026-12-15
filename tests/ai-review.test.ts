@@ -4,6 +4,7 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import type { Entry } from "#desk/types";
 
 const dir = mkdtempSync(join(tmpdir(), "ashare-ai-review-"));
 process.env.ASHARE_DATA_DIR = dir;
@@ -11,9 +12,12 @@ process.env.ASHARE_DATA_DIR = dir;
 const { cninfoPdfUrl, reviewInputs } = await import(
   "../server/utils/intelligence.ts"
 );
-const { generateAiReview, latestAiReview } = await import(
-  "../server/utils/ai-review.ts"
-);
+const {
+  buildReviewSnapshot,
+  generateAiReview,
+  latestAiReview,
+  ruleBasedReview,
+} = await import("../server/utils/ai-review.ts");
 const { defaults } = await import("#desk/types");
 
 test.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -106,6 +110,7 @@ test("AI 复盘教练支持规则降级与兼容 HTTP 模型，并持久化到 S
     const aiRes = await generateAiReview(b);
     assert.equal(aiRes.source, "兼容 HTTP API");
     assert.equal(aiRes.report.headline, "样本偏小，先坚持分五份纪律");
+    assert.match(aiRes.report.sampleWarning, /实盘平仓样本为 0 笔/);
     assert.equal(latestAiReview()?.source, "兼容 HTTP API");
   } finally {
     process.env.ASHARE_AGENT_DRIVER = oldDriver;
@@ -113,4 +118,75 @@ test("AI 复盘教练支持规则降级与兼容 HTTP 模型，并持久化到 S
     process.env.ASHARE_AGENT_MODEL = oldModel;
     srv.close();
   }
+});
+
+test("模拟成交不会补足实盘样本，缺少指数时不评价跑输，同期持平时显示真实数字", () => {
+  const snap = buildReviewSnapshot({
+    version: 1,
+    ledger: [],
+    pool: [],
+    ideas: [],
+    audit: [],
+    settings: { ...defaults, analyst: "rules" },
+  });
+  snap.paperTracking.simulatedFills = 16;
+  const paperOnly = ruleBasedReview(snap);
+  assert.match(paperOnly.headline, /尚无已平仓的实盘/);
+  assert.match(paperOnly.sampleWarning, /实盘平仓样本为 0 笔/);
+  assert.match(paperOnly.discipline, /模拟账户累计成交 16 笔/);
+  snap.linkedStats = { count: 1, winRate: 100, ratio: null };
+  snap.closedTotal = 1;
+  assert.match(ruleBasedReview(snap).headline, /等待同期净值与指数/);
+  snap.accountReturnPct = snap.indexReturnPct = 0;
+  snap.periodDays = 2;
+  assert.match(
+    ruleBasedReview(snap).headline,
+    /账户收益 0%，同期沪深 300 为 0%/,
+  );
+  assert.doesNotMatch(ruleBasedReview(snap).headline, /跑赢|跑输/);
+});
+
+test("30 天实盘样本按卖完日期计，保留更早买入的成本", (t) => {
+  t.mock.method(Date, "now", () => Date.parse("2026-12-14T07:00:00Z"));
+  const fill = (day: string, side: "buy" | "sell"): Entry => {
+    const at = day + "T02:00:00Z";
+    return {
+      type: "fill",
+      id: at,
+      at,
+      fill: {
+        at,
+        side,
+        code: "601000",
+        qty: 100,
+        price: side === "buy" ? "5" : "6",
+        fee: "5",
+      },
+    };
+  };
+  const snap = buildReviewSnapshot({
+    version: 1,
+    pool: [],
+    ideas: [],
+    audit: [],
+    settings: defaults,
+    ledger: [
+      {
+        type: "account",
+        id: "start",
+        at: "2026-10-28T02:00:00Z",
+        account: { date: "2026-10-28", cash: "10000", positions: [] },
+      },
+      fill("2026-11-02", "buy"),
+      fill("2026-11-03", "sell"),
+      fill("2026-11-04", "buy"),
+      fill("2026-11-16", "sell"),
+    ],
+  });
+  assert.equal(snap.closedTotal, 1);
+  assert.equal(snap.manualStats.winRate, 100);
+  assert.deepEqual(
+    snap.recentFills.map((f) => f.day),
+    ["2026-11-16"],
+  );
 });

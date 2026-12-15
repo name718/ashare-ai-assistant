@@ -1,4 +1,9 @@
+import { samePositions } from "#desk/receipt";
+import { Decimal } from "decimal.js";
 import { paperReport } from "#paper-tracking";
+import { labReport } from "../utils/strategy-lab";
+import { pickReport } from "../utils/pick-tracking";
+import { receiptAlerts, validateReceiptAlert } from "../utils/receipt";
 import { generateAiReview, latestAiReview } from "../utils/ai-review";
 import { stockDetail, stockAlerts } from "../utils/stock-detail";
 import { accountPerformance } from "../utils/performance";
@@ -29,10 +34,14 @@ import {
 } from "../utils/control";
 import {
   cancelPending,
+  deliveryHistory,
+  testNotification,
   notificationView,
   saveNotificationSettings,
 } from "../utils/dichat";
 import { monitor } from "../utils/engine";
+import { baseProfile, profileName } from "#desk/codex";
+import { codexView, profileSchema, configSchema } from "../utils/codex-config";
 import { testConnection, agentLabel } from "../utils/agent";
 import { query } from "../utils/market";
 import { catalog, shDay, type Account } from "../../shared/types";
@@ -54,6 +63,9 @@ const settings = z.object({
   hideReportAmounts: z.boolean().optional(),
   budgetMode: z.enum(["auto", "simple", "custom"]).optional(),
   tradeAmount: amount.optional(),
+  riskLimit: amount
+    .refine((value) => Number(value) > 0, "单笔风险额度应大于零")
+    .optional(),
   budget: amount,
   single: amount,
   perStock: amount,
@@ -157,6 +169,8 @@ export default defineEventHandler(async (event) => {
     validCli(getHeader(event, "x-guanshi-cli") || "");
   if (!authenticated && !cli)
     throw createError({ statusCode: 401, message: "请登录" });
+  if (action === "strategy-lab" && method === "GET")
+    return { report: labReport() };
   if (action === "status" && method === "GET") return runtimeStatus();
   if (action === "stock" && method === "GET") {
     const symbol = code.safeParse(getQuery(event).code);
@@ -176,7 +190,10 @@ export default defineEventHandler(async (event) => {
       });
     }
   }
-  if (action === "paper" && method === "GET") {
+  if (
+    ["paper", "picks", "deliveries"].includes(action || "") &&
+    method === "GET"
+  ) {
     const page = z.coerce
       .number()
       .int()
@@ -185,6 +202,9 @@ export default defineEventHandler(async (event) => {
       .safeParse(getQuery(event).page ?? 1);
     if (!page.success)
       throw createError({ statusCode: 400, message: "页码无效" });
+    if (action === "picks")
+      return pickReport(page.data, getQuery(event).blocked === "1");
+    if (action === "deliveries") return deliveryHistory(page.data);
     return paperReport(page.data);
   }
   if (action === "performance" && method === "GET")
@@ -200,17 +220,32 @@ export default defineEventHandler(async (event) => {
     const account = ledgerView(b.ledger, settledDay());
     return {
       notifications: notificationView(),
+      dailyCoach: JSON.parse(get("dailyCoach") || "null"),
       alerts: stockAlerts(),
       book: b,
       account,
       monitor: monitor.view(b, account),
       agentDriver: agentLabel(),
+      codex: codexView(b.settings.codex),
       hasToken: !!get("token"),
     };
   }
   if (method !== "POST") throw createError({ statusCode: 405 });
   const body = (await readBody(event)) || {};
   try {
+    if (action === "notification-test") return await testNotification();
+    if (action === "receipt-alerts") {
+      const input = z
+        .object({
+          code,
+          side: z.enum(["buy", "sell"]),
+          at: z.iso.datetime({ offset: true }),
+        })
+        .parse(body);
+      return {
+        items: receiptAlerts(book().ledger, input.code, input.side, input.at),
+      };
+    }
     if (action === "notifications") {
       const data = notifications.parse(body);
       transaction(() =>
@@ -239,8 +274,15 @@ export default defineEventHandler(async (event) => {
       return { ok: true };
     }
     if (action === "agent-test") {
-      await testConnection();
-      return { ok: true };
+      const local = codexView(book().settings.codex);
+      if (!local && body.profile !== undefined)
+        throw Error("HTTP 驱动无法测试本机模型");
+      const profile =
+        body.profile === undefined
+          ? baseProfile(local?.config)
+          : profileSchema.parse(body.profile);
+      await testConnection(profile);
+      return { ok: true, label: agentLabel(profile) };
     }
     if (action === "ai-review") {
       const b = book();
@@ -286,8 +328,18 @@ export default defineEventHandler(async (event) => {
       switch (action) {
         case "confirm-cash": {
           const cash = amount.parse(body.cash);
+          const operation = z
+            .enum(["入金", "出金", "余额核对"])
+            .default("余额核对")
+            .parse(body.cashAction);
+          const previous = ledgerView(b.ledger, settledDay());
+          if (
+            (operation === "入金" && Number(cash) <= Number(previous.cash)) ||
+            (operation === "出金" && Number(cash) >= Number(previous.cash))
+          )
+            throw Error("请核对资金方向和金额");
           const account = {
-            ...ledgerView(b.ledger, settledDay()),
+            ...previous,
             cash,
             date: shDay(),
           };
@@ -296,10 +348,16 @@ export default defineEventHandler(async (event) => {
             at: now,
             type: "account",
             cashOnly: true,
+            ...(operation !== "余额核对"
+              ? { cashDelta: new Decimal(cash).minus(previous.cash).toFixed(2) }
+              : {}),
             account,
           });
           b.cashConfirmed = true;
-          audit(b, "核对实际可用现金");
+          audit(
+            b,
+            operation + " · 可用现金 " + previous.cash + " → " + cash + " 元",
+          );
           break;
         }
         case "auto-budget": {
@@ -319,8 +377,25 @@ export default defineEventHandler(async (event) => {
           )
             throw Error("持仓代码重复");
           const account: Account = { ...data, date: shDay() };
-          b.ledger.push({ id, at: now, type: "account", account });
-          audit(b, "手动校正资金及持仓");
+          const cashOnly =
+            b.ledger.some((e) => e.type === "account") &&
+            samePositions(
+              ledgerView(b.ledger, settledDay()).positions,
+              data.positions,
+            );
+          b.ledger.push({
+            id,
+            at: now,
+            type: "account",
+            account,
+            ...(cashOnly ? { cashOnly: true } : {}),
+          });
+          audit(
+            b,
+            cashOnly
+              ? "余额核对 · 可用现金 " + data.cash + " 元"
+              : "手动校正资金及持仓",
+          );
           break;
         }
         case "fill": {
@@ -333,11 +408,15 @@ export default defineEventHandler(async (event) => {
               fee: amount,
               at: z.iso.datetime({ offset: true }),
               idea: z.string().optional(),
+              alertId: z.string().min(1).max(200).optional(),
             })
             .parse(body);
           if (Date.parse(f.at) > Date.now() + 1000)
             throw Error("成交时间不能在未来");
-          const last = b.ledger.filter((e) => e.type === "account").at(-1);
+          const last =
+            b.ledger
+              .filter((e) => e.type === "account" && e.cashDelta == null)
+              .at(-1) ?? b.ledger.find((e) => e.type === "account");
           if (!last || tradeSecond(f.at) < tradeSecond(last.at))
             throw Error(
               "成交时间须在最近账户快照之后，较早的成交请通过账户校正处理",
@@ -352,6 +431,7 @@ export default defineEventHandler(async (event) => {
             )
               throw Error("成交与关联建议不匹配");
           }
+          validateReceiptAlert(b.ledger, f);
           b.ledger.push({ id, at: f.at, type: "fill", fill: f });
           ledgerView(b.ledger, settledDay());
           audit(b, "登记实际成交 · " + f.code + " · " + f.qty + " 股");
@@ -396,6 +476,21 @@ export default defineEventHandler(async (event) => {
           audit(b, "启用简易预算 · 每次最多 " + b.settings.tradeAmount + " 元");
           break;
         }
+        case "codex-settings": {
+          if (!codexView())
+            throw Error("HTTP 驱动由服务端管理，不使用本机 Codex 设置");
+          const config = configSchema.parse(body.codex);
+          b.settings.codex = config;
+          audit(
+            b,
+            "更新本机模型 · " +
+              profileName(config) +
+              (config.intraday
+                ? " · 盘中 " + profileName(config.intraday)
+                : ""),
+          );
+          break;
+        }
         case "settings": {
           const cfg = settings.parse(body.settings);
           if (cfg.feed === "live" && cfg.analyst === "rules")
@@ -405,7 +500,9 @@ export default defineEventHandler(async (event) => {
           if (body.clearToken === true) put("token", "");
           if (monitor.running && cfg.feed === "live" && !get("token"))
             throw Error("请先设置行情令牌");
-          b.settings = cfg;
+          b.settings = b.settings.codex
+            ? { ...cfg, codex: b.settings.codex }
+            : cfg;
           audit(b, "更新策略与数据源配置");
           break;
         }

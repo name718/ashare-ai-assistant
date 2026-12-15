@@ -98,14 +98,14 @@ watch(() => state.value?.book.settings.interval, schedulePoll);
     </header>
     <div class="pnl-grid">
       <div class="pnl-tile" :class="color(today?.value)">
-        <small>今日盈亏</small>
+        <small>今日账户盈亏</small>
         <strong :class="color(today?.value)">{{ signed(today?.value) }}</strong>
         <small>{{
           today?.note || (result ? "等待当日行情与持仓基准" : "正在读取")
         }}</small>
       </div>
       <div class="pnl-tile" :class="color(result?.floating)">
-        <small>持仓浮盈亏</small>
+        <small>持仓浮盈亏（未扣卖出费用）</small>
         <strong :class="color(result?.floating)">{{
           signed(result?.floating)
         }}</strong>
@@ -115,6 +115,14 @@ watch(() => state.value?.book.settings.interval, schedulePoll);
             : "按现有持仓和成本价估算"
         }}</small>
       </div>
+    </div>
+    <div v-if="state?.dailyCoach" class="coach-box">
+      <small
+        >收盘复盘 · {{ state.dailyCoach.day }} ·
+        {{ state.dailyCoach.source }}</small
+      >
+      <p class="coach-title">{{ state.dailyCoach.summary }}</p>
+      <p>{{ state.dailyCoach.tip }}</p>
     </div>
     <p v-if="error || result?.warning" class="note" role="status">
       {{ error || result?.warning }}
@@ -132,7 +140,7 @@ watch(() => state.value?.book.settings.interval, schedulePoll);
           <LazyNetChart :points="result.curve" />
           <small class="curve-tip">
             近 30 天收盘净值，同日起点为
-            1；校正资金、持仓或缺少收盘价后重新起算。
+            1。校正持仓或缺少收盘价后重新起算，现金变动按日剔除。
           </small>
         </template>
         <p v-else class="sub-empty">等待至少两个可核对的账户与指数收盘日。</p>
@@ -146,8 +154,8 @@ watch(() => state.value?.book.settings.interval, schedulePoll);
             <small>{{
               group === "linked" ? "关联建议买入" : "自主买入"
             }}</small>
-            <b>已平 {{ result.stats[group].count }} 笔</b>
-            <div class="stat-nums">
+            <b>近 30 天已平 {{ result.stats[group].count }} 笔</b>
+            <div v-if="result.stats[group].count" class="stat-nums">
               <span
                 >胜率
                 <strong>{{
@@ -165,10 +173,11 @@ watch(() => state.value?.book.settings.interval, schedulePoll);
                 }}</strong></span
               >
             </div>
+            <small v-else>等一批买入的股票全部卖完后统计胜率。</small>
           </div>
         </div>
         <small v-if="result" class="stats-foot"
-          >按买入关联分组，先进先出，整批卖完计一笔（已扣费用）；期初持仓不参与统计。</small
+          >按实盘买入批次统计，整批卖完计一笔，盈亏已扣登记费用。期初导入的持仓只参与账户收益计算。</small
         >
 
         <div class="coach-box">
@@ -203,9 +212,7 @@ watch(() => state.value?.book.settings.interval, schedulePoll);
               {{ review.report.sampleWarning }}</small
             >
           </template>
-          <p v-else>
-            结合近 30 天实盘胜率、净值回撤与影子模拟盘，生成客观的纪律复盘。
-          </p>
+          <p v-else>查看近 30 天实盘平仓记录、收盘回撤和单独统计的模拟结果。</p>
         </div>
       </ElCollapseItem>
       <ElCollapseItem title="查看近 30 天收益明细">

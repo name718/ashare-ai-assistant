@@ -6,7 +6,7 @@ import math
 import re
 import sys
 
-from quote_sources import daily_pair, five_minutes, spot as fetch_spot_1m
+from quote_sources import daily_pair, delayed_bar, five_minutes, spot as fetch_spot_1m
 
 
 def fetch(code, with_spot=False):
@@ -34,6 +34,7 @@ def fetch(code, with_spot=False):
         spot = fetch_spot_1m(code)
         if spot:
             out["spot"] = spot
+    out["delayed"] = delayed_bar(records[-1])
     return out
 
 

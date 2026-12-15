@@ -5,9 +5,27 @@ import {
   dueReports,
   tradingClock,
   parseCalendar,
+  tradeSignalExpiry,
   reportExpiry,
 } from "../shared/trading-schedule.ts";
 const t = (s: string) => Date.parse(s + "+08:00");
+test("到价提醒在午休或盯盘结束时失效，拒绝休市行情", () => {
+  for (const [from, limit, expected] of [
+    ["10:00", "10:06", "10:06"],
+    ["11:25", "11:31", "11:30"],
+    ["14:50", "14:56", "14:55"],
+  ] as const) {
+    const time = (s: string) => t("2026-12-11T" + s);
+    assert.equal(tradeSignalExpiry(time(from), time(limit)), time(expected));
+  }
+  for (const at of [
+    t("2026-12-11T11:30"),
+    t("2026-12-11T14:55"),
+    t("2026-12-12T10:00"),
+    NaN,
+  ])
+    assert.equal(tradeSignalExpiry(at, at + 360000), 0);
+});
 test("北京交易时段与周报窗口，收盘后晚启动不补发", () => {
   for (const [time, want] of [
     ["09:04", []],

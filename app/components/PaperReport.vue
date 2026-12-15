@@ -32,7 +32,7 @@ const rate = (value: number | null) =>
 <template>
   <section class="card paper-card">
     <header>
-      <h2>提醒成绩单（影子模拟验证）</h2>
+      <h2>提醒成绩单（模拟账户）</h2>
       <ElButton link type="primary" :loading="pending" @click="refresh()"
         >刷新</ElButton
       >
@@ -40,14 +40,19 @@ const rate = (value: number | null) =>
     <p v-if="error" class="note">成绩单暂时无法读取，请刷新。</p>
     <p v-else-if="!data" class="empty">正在读取提醒记录…</p>
     <template v-else-if="data.total">
-      <div v-if="data.values" class="paper-metrics">
+      <p v-if="!data.fills" class="note">
+        已有提醒送达，尚无模拟成交。第一笔模拟成交后开始比较收益。
+      </p>
+      <div v-else-if="data.values" class="paper-metrics">
         <article class="paper-tile" :class="tone(data.values.difference)">
-          <small>跟随提醒 vs 一直持有</small>
-          <strong :class="tone(data.values.difference)"
-            >{{ data.values.difference >= 0 ? "多赚 +" : "少赚 -" }}¥{{
-              fmt(Math.abs(data.values.difference))
-            }}</strong
-          >
+          <small>模拟跟随提醒与持有原股票的差额</small>
+          <strong :class="tone(data.values.difference)">{{
+            data.values.difference === 0
+              ? "持平"
+              : (data.values.difference > 0 ? "+" : "−") +
+                fmt(Math.abs(data.values.difference)) +
+                " 元"
+          }}</strong>
           <small>估值截至 {{ time(data.values.asOf) }}</small>
         </article>
         <article class="paper-tile">

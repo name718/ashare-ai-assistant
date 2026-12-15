@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   estimate,
+  holdingProtection,
   remainingLots,
   sellReferences,
 } from "../shared/stock-detail.ts";
@@ -130,6 +131,14 @@ test("保护线次日才生效，收盘下跌不放宽，旧账缺少日线不�
   const x = sellReferences([buy], q, history, 200, now)[0]!;
   assert.equal(x.target, 4.5);
   assert.ok(x.nextLine! > x.target!);
+  assert.deepEqual(
+    holdingProtection([x, { ...x, id: "another-lot", tradable: 100 }]),
+    {
+      protectionLevels: [{ price: 4.5, qty: 300 }],
+      holdingStops: [4.5],
+      protectionQty: 300,
+    },
+  );
   // +20% gain (5.0 -> 6.0) should tighten protection multiple to 1.2x ATR
   assert.equal(x.atrMultiple, 1.2);
   assert.equal(
@@ -143,4 +152,23 @@ test("保护线次日才生效，收盘下跌不放宽，旧账缺少日线不�
     x.nextLine,
   );
   assert.equal(sellReferences([buy], q, {}, 200, now)[0]?.target, null);
+});
+
+test("两笔 50 股合并保护，跨档只在累计可卖整手时提醒，不提前卖出锁定股", () => {
+  if (buy.type !== "fill") throw Error();
+  const a = { ...buy, fill: { ...buy.fill, qty: 50 } };
+  const b = { ...a, id: "b" };
+  const merge = (last: Entry, price = 4.5) =>
+    holdingProtection(
+      sellReferences([a, last], { ...q, price }, hist, 100, now),
+    );
+  assert.deepEqual(merge(b).protectionLevels, [{ price: 4.5, qty: 100 }]);
+  assert.equal(merge(b).protectionQty, 100);
+  const c = { ...b, fill: { ...b.fill, price: "5.20" } };
+  assert.equal(merge(c, 4.6).protectionQty, 0);
+  assert.equal(merge(c).protectionQty, 100);
+  assert.equal(
+    merge({ ...b, at: q.at, fill: { ...b.fill, at: q.at } }).protectionQty,
+    0,
+  );
 });

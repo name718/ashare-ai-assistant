@@ -37,8 +37,15 @@ test("净值按同日起算，资金校正和缺价不制造回撤", () => {
   const original = netHistory([open], { [code]: quotes }, index, dates[0]!);
   assert.equal(original.curve.at(-1)?.account, 0.7);
   assert.ok(Math.abs(original.drawdown! - 30) < 1e-9);
-  const reset = netHistory(
+  const updated = netHistory(
     [open, { ...open, at: time(3), cashOnly: true }],
+    { [code]: quotes },
+    index,
+    dates[0]!,
+  );
+  assert.deepEqual(updated, original);
+  const reset = netHistory(
+    [open, { ...open, at: time(3) }],
     { [code]: quotes },
     index,
     dates[0]!,
@@ -49,6 +56,37 @@ test("净值按同日起算，资金校正和缺价不制造回撤", () => {
   assert.equal(
     netHistory([open], { [code]: quotes }, index, dates[0]!).drawdown,
     null,
+  );
+});
+
+test("现金转入、转出与部分成交费用分开核算，账户净值连续", () => {
+  const days = [1, 2, 3, 4].map((day) => time(day).slice(0, 10));
+  const series = days.map((day) => ({ day, close: 4000 }));
+  const quotes = Object.fromEntries(
+    days.map((day) => [day, { time: day + " 15:00:00", price: 5 }]),
+  );
+  const deposit: Entry = {
+    ...open,
+    at: time(2),
+    cashOnly: true,
+    account: { ...open.account, cash: "1500" },
+  };
+  const sale = fill(2, "sell", 50, "5");
+  const withdrawal: Entry = {
+    ...open,
+    at: time(3),
+    cashOnly: true,
+    account: { ...open.account, cash: "748" },
+  };
+  const result = netHistory(
+    [open, deposit, sale, withdrawal],
+    { [code]: quotes },
+    series,
+    days[0]!,
+  );
+  assert.deepEqual(
+    result.curve.map((x) => x.account),
+    [1, 0.999, 0.999, 0.999],
   );
 });
 test("卖出先扣快照仓，再按批次结算，按开仓关联归因", () => {

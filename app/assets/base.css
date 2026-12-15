@@ -376,6 +376,26 @@ main {
   min-width: 0;
   flex: 1;
 }
+.today-cue-body h2 {
+  margin: 0;
+  font-size: 18px;
+}
+.today-cue-body p {
+  margin: 6px 0 0;
+}
+.current-signal {
+  flex: 1 0 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  border-top: 1px solid var(--edge);
+  padding-top: 10px;
+}
+.current-signal small {
+  font-variant-numeric: tabular-nums;
+}
 .today-cue small,
 .today-cue strong {
   display: block;
@@ -1007,5 +1027,14 @@ form > label:not(.switchline) {
   }
   .holdings-table .cell {
     padding-inline: 5px;
+  }
+}
+
+@media (max-width: 480px) {
+  .topline .breadcrumb {
+    display: none;
+  }
+  .topline .topline-right {
+    margin-left: auto;
   }
 }
